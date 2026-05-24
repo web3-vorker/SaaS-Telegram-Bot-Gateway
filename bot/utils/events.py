@@ -1,0 +1,153 @@
+import asyncio
+from datetime import datetime, timedelta
+
+from bot.config.config import bot_config
+from bot.utils.logger import logger
+from bot.utils.api import api_request, SubscriptionInactiveError
+from bot.utils.time_utils import format_time_for_display
+
+
+async def process_event(event: dict, bot):
+    """Обработка событий из backend"""
+    payload = event.get("payload") or {}
+    event_type = event.get("type")
+    
+    # Обработка событий для клиентов (напоминания)
+    if event_type == "appointment_reminder":
+        client_tg_id = payload.get("client_tg_id")
+        text = payload.get("text")
+
+        if not client_tg_id or not text:
+            logger.warning(f"Пропускаем событие с некорректным payload: {event}")
+            return
+
+        try:
+            await bot.send_message(chat_id=client_tg_id, text=text)
+            logger.info(f"Отправлено событие {event['id']} клиенту {client_tg_id}")
+            try:
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+            except SubscriptionInactiveError:
+                logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
+        except Exception as e:
+            logger.error(f"Ошибка отправки события {event['id']} клиенту {client_tg_id}: {e}")
+    
+    # Обработка событий для владельцев бизнеса (новые записи)
+    elif event_type == "new_appointment":
+        owner_tg_id = payload.get("owner_tg_id")
+        if not owner_tg_id:
+            logger.warning(f"Пропускаем событие new_appointment без owner_tg_id: {event}")
+            return
+        
+        # Преобразуем время из UTC в локальное с учетом смещения
+        time_str = payload.get('time', 'N/A')
+        if time_str != 'N/A':
+            time_display = format_time_for_display(time_str, bot_config.utc_offset_hours)
+        else:
+            time_display = 'N/A'
+
+        
+        message = (
+            f"🆕 <b>Новая запись!</b>\n\n"
+            f"👤 Клиент: {payload.get('client_name', 'N/A')}\n"
+            f"✂️ Услуга: {payload.get('service_name', 'N/A')}\n"
+            f"👨‍💼 Сотрудник: {payload.get('staff_name', 'N/A')}\n"
+            f"📅 Дата: {payload.get('date', 'N/A')}\n"
+            f"⏰ Время: {time_display}\n"
+        )
+        
+        try:
+            await bot.send_message(chat_id=owner_tg_id, text=message, parse_mode="HTML")
+            logger.info(f"Отправлено уведомление о новой записи владельцу {owner_tg_id}")
+            try:
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+            except SubscriptionInactiveError:
+                logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
+        except Exception as e:
+            logger.error(f"Ошибка отправки уведомления о новой записи владельцу {owner_tg_id}: {e}")
+    
+    # Обработка событий для владельцев бизнеса (клиент отменил запись)
+    elif event_type == "cancelled_appointment_by_client":
+        owner_tg_id = payload.get("owner_tg_id")
+        if not owner_tg_id:
+            logger.warning(f"Пропускаем событие cancelled_appointment_by_client без owner_tg_id: {event}")
+            return
+        
+        # Преобразуем время из UTC в локальное с учетом смещения
+        time_str = payload.get('time', 'N/A')
+        if time_str != 'N/A':
+            time_display = format_time_for_display(time_str, bot_config.utc_offset_hours)
+        else:
+            time_display = 'N/A'
+        
+        message = (
+            f"❌ <b>Запись отменена клиентом</b>\n\n"
+            f"👤 Клиент: {payload.get('client_name', 'N/A')}\n"
+            f"💼 Услуга: {payload.get('service_name', 'N/A')}\n"
+            f"✂️ Мастер: {payload.get('staff_name', 'N/A')}\n"
+            f"📅 Дата: {payload.get('date', 'N/A')}\n"
+            f"⏰ Время: {time_display}"
+        )
+        
+        try:
+            await bot.send_message(chat_id=owner_tg_id, text=message, parse_mode="HTML")
+            logger.info(f"Отправлено уведомление об отмене записи клиентом владельцу {owner_tg_id}")
+            try:
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+            except SubscriptionInactiveError:
+                logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
+        except Exception as e:
+            logger.error(f"Ошибка отправки уведомления об отмене записи владельцу {owner_tg_id}: {e}")
+    
+    # Обработка событий для клиентов (админ отменил запись)
+    elif event_type == "cancelled_appointment_by_admin":
+        client_tg_id = payload.get("client_tg_id")
+        if not client_tg_id:
+            logger.warning(f"Пропускаем событие cancelled_appointment_by_admin без client_tg_id: {event}")
+            return
+        
+        # Преобразуем время из UTC в локальное с учетом смещения
+        time_str = payload.get('time', 'N/A')
+        if time_str != 'N/A':
+            time_display = format_time_for_display(time_str, bot_config.utc_offset_hours)
+        else:
+            time_display = 'N/A'
+
+        message = (
+            f"❌ <b>Ваша запись отменена</b>\n\n"
+            f"📅 Дата: {payload.get('date', 'N/A')}\n"
+            f"⏰ Время: {time_display}\n"
+            f"💼 Услуга: {payload.get('service_name', 'N/A')}\n"
+            f"✂️ Мастер: {payload.get('staff_name', 'N/A')}\n\n"
+            f"Если у вас есть вопросы, свяжитесь с нами."
+        )
+        
+        try:
+            await bot.send_message(chat_id=client_tg_id, text=message, parse_mode="HTML")
+            logger.info(f"Отправлено уведомление об отмене записи администратором клиенту {client_tg_id}")
+            try:
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+            except SubscriptionInactiveError:
+                logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
+        except Exception as e:
+            logger.error(f"Ошибка отправки уведомления об отмене записи клиенту {client_tg_id}: {e}")
+    
+    else:
+        logger.warning(f"Неизвестный тип события: {event_type}")
+
+
+async def poll_events(bot):
+    """Опрос событий из backend"""
+    EVENT_POLL_INTERVAL = bot_config.event_poll_interval
+    
+    while True:
+        try:
+            events = await api_request("GET", "/api/v1/events/")
+            if isinstance(events, list):
+                for event in events:
+                    await process_event(event, bot)
+        except SubscriptionInactiveError:
+            # Подписка неактивна - просто пропускаем этот цикл, не логируем как ошибку
+            logger.info("Подписка неактивна, пропускаем опрос событий")
+        except Exception as e:
+            logger.error(f"Ошибка получения событий: {e}")
+        await asyncio.sleep(EVENT_POLL_INTERVAL)
