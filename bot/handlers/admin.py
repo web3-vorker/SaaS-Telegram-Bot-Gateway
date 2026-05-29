@@ -10,6 +10,7 @@ from bot.init_bot import dp
 from bot.states import BookingStates, AdminStates
 from bot.utils import api_request, get_client_profile, utc_to_local
 from bot.utils.api import SubscriptionInactiveError
+from bot.utils.context import current_api_key
 from bot.keyboards.admin import get_admin_main_keyboard, get_admin_back_keyboard
 from bot.config.config import bot_config
 
@@ -18,7 +19,7 @@ async def send_admin_panel(message: Message, edit: bool = False):
     """Отправить админ-панель"""
     try:
         # Проверяем статус подписки через любой админский endpoint
-        await api_request("GET", "/admin/services/")
+        await api_request("GET", "/admin/services/", api_key=current_api_key.get())
         
         keyboard = get_admin_main_keyboard()
 
@@ -80,8 +81,8 @@ async def admin_all_appointments(callback: CallbackQuery):
     
     try:
         # Получаем количество записей по периодам
-        all_appointments = await api_request("GET", "/admin/appointments/")
-        unmarked_appointments = await api_request("GET", "/admin/appointments/unmarked/")
+        all_appointments = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
+        unmarked_appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
         
         now = datetime.now()
         today = now.date()
@@ -147,7 +148,7 @@ async def admin_appointment_history(callback: CallbackQuery, page: int = 0):
     
     try:
         # Получаем историю записей
-        history = await api_request("GET", "/admin/appointments/history/")
+        history = await api_request("GET", "/admin/appointments/history/", api_key=current_api_key.get())
         
         if not history:
             text = "📜 <b>История записей</b>\n\nИстория пуста."
@@ -244,11 +245,11 @@ async def show_filtered_appointments(callback: CallbackQuery):
     filter_type = callback.data.split(":")[1]
     
     try:
-        all_appointments = await api_request("GET", "/admin/appointments/")
+        all_appointments = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
         
         # Для неотмеченных используем отдельный endpoint
         if filter_type == "unmarked":
-            all_appointments = await api_request("GET", "/admin/appointments/unmarked/")
+            all_appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
     except Exception as e:
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             get_admin_back_keyboard()
@@ -387,7 +388,7 @@ async def show_appointment_details(callback: CallbackQuery):
     appointment_id = int(callback.data.split(":")[1])
     
     try:
-        appointments = await api_request("GET", "/admin/appointments/")
+        appointments = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
         apt = next((a for a in appointments if a["id"] == appointment_id), None)
         
         if not apt:
@@ -436,7 +437,7 @@ async def confirm_cancel_appointment(callback: CallbackQuery):
     appointment_id = int(callback.data.split(":")[1])
     
     try:
-        appointments = await api_request("GET", "/admin/appointments/")
+        appointments = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
         apt = next((a for a in appointments if a["id"] == appointment_id), None)
         
         if not apt:
@@ -487,7 +488,7 @@ async def execute_cancel_appointment(callback: CallbackQuery):
     try:
         # Отменяем запись через admin API
         # Backend сам создаст событие и отправит уведомление клиенту через poll_events
-        await api_request("POST", f"/admin/appointments/{appointment_id}/cancel/")
+        await api_request("POST", f"/admin/appointments/{appointment_id}/cancel/", api_key=current_api_key.get())
         
         text = (
             "✅ <b>Запись отменена</b>\n\n"
@@ -518,7 +519,7 @@ async def admin_manage_staffs(callback: CallbackQuery):
     """Меню управления сотрудниками"""
     await callback.answer()
     try:
-        staffs = await api_request("GET", "/admin/staffs/")
+        staffs = await api_request("GET", "/admin/staffs/", api_key=current_api_key.get())
     except Exception as e:
         if "RATE_LIMIT" in str(e):
             await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.")
@@ -551,7 +552,7 @@ async def admin_manage_services(callback: CallbackQuery):
     """Меню управления услугами"""
     await callback.answer()
     try:
-        services = await api_request("GET", "/admin/services/")
+        services = await api_request("GET", "/admin/services/", api_key=current_api_key.get())
     except Exception as e:
         if "RATE_LIMIT" in str(e):
             await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=keyboard)
@@ -585,7 +586,7 @@ async def admin_create_appointment_start(callback: CallbackQuery, state: FSMCont
     
     try:
         # Получаем список услуг
-        services = await api_request("GET", "/api/v1/services/")
+        services = await api_request("GET", "/api/v1/services/", api_key=current_api_key.get())
     
         if not services:
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -637,7 +638,7 @@ async def mark_appointment_completed(callback: CallbackQuery):
     
     try:
         # Получаем информацию о записи из неотмеченных
-        appointments = await api_request("GET", "/admin/appointments/unmarked/")
+        appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
         apt = next((a for a in appointments if a["id"] == appointment_id), None)
         
         if not apt:
@@ -648,14 +649,15 @@ async def mark_appointment_completed(callback: CallbackQuery):
         await api_request(
             "POST", 
             f"/admin/appointments/{appointment_id}/update-status/",
-            params={"client_id": apt["client_id"], "new_status": "completed"}
+            params={"client_id": apt["client_id"], "new_status": "completed"},
+            api_key=current_api_key.get()
         )
         
         await callback.answer("✅ Запись отмечена как выполненная", show_alert=True)
         
         # Возвращаемся к списку неотмеченных записей
         # Получаем обновленный список
-        unmarked_appointments = await api_request("GET", "/admin/appointments/unmarked/")
+        unmarked_appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
         
         if not unmarked_appointments:
             text = "📅 <b>Записи неотмеченные (0):</b>\n\nВсе записи отмечены!"
@@ -689,7 +691,7 @@ async def mark_appointment_no_show(callback: CallbackQuery):
     
     try:
         # Получаем информацию о записи из неотмеченных
-        appointments = await api_request("GET", "/admin/appointments/unmarked/")
+        appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
         apt = next((a for a in appointments if a["id"] == appointment_id), None)
         
         if not apt:
@@ -700,14 +702,15 @@ async def mark_appointment_no_show(callback: CallbackQuery):
         await api_request(
             "POST", 
             f"/admin/appointments/{appointment_id}/update-status/",
-            params={"client_id": apt["client_id"], "new_status": "no_show"}
+            params={"client_id": apt["client_id"], "new_status": "no_show"},
+            api_key=current_api_key.get()
         )
         
         await callback.answer("❌ Запись отмечена как 'не пришел'", show_alert=True)
         
         # Возвращаемся к списку неотмеченных записей
         # Получаем обновленный список
-        unmarked_appointments = await api_request("GET", "/admin/appointments/unmarked/")
+        unmarked_appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
         
         if not unmarked_appointments:
             text = "📅 <b>Записи неотмеченные (0):</b>\n\nВсе записи отмечены!"
@@ -821,7 +824,8 @@ async def exception_type_nonworking(callback: CallbackQuery, state: FSMContext):
         # Создаем исключение через API (используем params, не data)
         result = await api_request(
             "POST",
-            f"/admin/schedule-exception/?date={date_str}&is_working=false"
+            f"/admin/schedule-exception/?date={date_str}&is_working=false",
+            api_key=current_api_key.get()
         )
         
         from datetime import datetime
@@ -917,7 +921,8 @@ async def process_custom_end_time(message: Message, state: FSMContext):
         # Создаем исключение через API (используем params)
         result = await api_request(
             "POST",
-            f"/admin/schedule-exception/?date={date_str}&is_working=true&custom_start={custom_start}&custom_end={custom_end}"
+            f"/admin/schedule-exception/?date={date_str}&is_working=true&custom_start={custom_start}&custom_end={custom_end}",
+            api_key=current_api_key.get()
         )
         
         date_obj = datetime.strptime(date_str, "%Y-%m-%d")
@@ -953,7 +958,7 @@ async def admin_list_exceptions(callback: CallbackQuery):
     await callback.answer()
     
     try:
-        exceptions = await api_request("GET", "/admin/schedule-exceptions/")
+        exceptions = await api_request("GET", "/admin/schedule-exceptions/", api_key=current_api_key.get())
         
         if not exceptions:
             text = "📋 <b>Исключения в графике</b>\n\nИсключений пока нет."
@@ -1007,7 +1012,7 @@ async def delete_exception(callback: CallbackQuery):
     exception_id = int(callback.data.split("_")[2])
     
     try:
-        await api_request("DELETE", f"/admin/schedule-exception/{exception_id}")
+        await api_request("DELETE", f"/admin/schedule-exception/{exception_id}", api_key=current_api_key.get())
         
         await callback.answer("✅ Исключение удалено", show_alert=True)
         

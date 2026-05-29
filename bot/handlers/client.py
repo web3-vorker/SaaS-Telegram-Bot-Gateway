@@ -13,20 +13,33 @@ from bot.keyboards.client import get_client_main_menu, get_back_to_menu_keyboard
 from bot.states import BookingStates
 from bot.utils import api_request, get_client_profile, utc_to_local, format_time
 from bot.utils.api import SubscriptionInactiveError
+from bot.utils.context import current_owner_tg_id
 from bot.config.config import bot_config
 
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
-    """Обработчик команды /start"""    
-    # Проверяем, является ли пользователь владельцем по TG ID
-    is_owner = message.from_user.id == bot_config.owner_tg_id
+    """Обработчик команды /start"""
+    from bot.utils.logger import logger
+    logger.info("cmd_start_handler_called", 
+               user_id=message.from_user.id, 
+               username=message.from_user.username)
     
+    # Проверяем, является ли пользователь владельцем по TG ID
+    owner_tg_id = current_owner_tg_id.get() or getattr(bot_config, "owner_tg_id", None)
+    is_owner = owner_tg_id is not None and message.from_user.id == owner_tg_id
+
+    logger.info("start_handler_check", 
+               owner_tg_id=owner_tg_id, 
+               is_owner=is_owner,
+               user_id=message.from_user.id)
+
     if is_owner:
         # Для владельца всегда показываем админ-панель (она сама обработает неактивную подписку)
+        logger.info("start_handler_showing_admin_panel", user_id=message.from_user.id)
         await send_admin_panel(message)
         return
-    
+
     # Для обычных клиентов
     try:
         client_data = await get_client_profile(message.from_user.id, message.from_user.first_name)

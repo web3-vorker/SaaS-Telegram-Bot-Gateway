@@ -4,6 +4,7 @@ from bot.utils.logger import logger
 
 # Конфигурация
 from bot.config.config import bot_config
+from bot.utils.context import current_api_key
 
 API_KEY = bot_config.api_key
 API_URL = bot_config.api_url
@@ -17,7 +18,7 @@ class SubscriptionInactiveError(Exception):
         super().__init__(self.message)
 
 
-async def api_request(method: str, endpoint: str, data: dict = None, params: dict = None):
+async def api_request(method: str, endpoint: str, data: dict = None, params: dict = None, api_key: str | None = None):
     """
     Выполняет запрос к API с улучшенной обработкой ошибок.
     
@@ -26,6 +27,7 @@ async def api_request(method: str, endpoint: str, data: dict = None, params: dic
         endpoint: API endpoint
         data: Данные для отправки
         params: Query параметры
+        api_key: Ключ для конкретного бота/бизнеса
         
     Returns:
         JSON ответ от API
@@ -34,14 +36,19 @@ async def api_request(method: str, endpoint: str, data: dict = None, params: dic
         SubscriptionInactiveError: Когда подписка бизнеса неактивна
         Exception: При других ошибках сети, таймауте или ошибках API
     """
-    headers = {"X-API-Key": API_KEY}
+    api_key = api_key or current_api_key.get() or API_KEY
+    # Не добавляем заголовок, если api_key отсутствует; приводим к str, чтобы aiohttp не падал
+    if api_key is None:
+        headers = {}
+    else:
+        headers = {"X-API-Key": str(api_key)}
     url = f"{API_URL}{endpoint}"
     
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
             try:
                 if method == "GET":
-                    async with session.get(url, headers=headers, params=params or data) as response:
+                    async with session.get(url, headers=headers, params=(params or data)) as response:
                         if response.status == 429:
                             logger.warning(f"Rate limit exceeded for {endpoint}")
                             raise Exception("RATE_LIMIT")

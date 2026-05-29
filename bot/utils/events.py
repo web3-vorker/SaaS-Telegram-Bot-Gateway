@@ -7,7 +7,7 @@ from bot.utils.api import api_request, SubscriptionInactiveError
 from bot.utils.time_utils import format_time_for_display
 
 
-async def process_event(event: dict, bot):
+async def process_event(event: dict, bot, api_key: str):
     """Обработка событий из backend"""
     payload = event.get("payload") or {}
     event_type = event.get("type")
@@ -25,7 +25,7 @@ async def process_event(event: dict, bot):
             await bot.send_message(chat_id=client_tg_id, text=text)
             logger.info(f"Отправлено событие {event['id']} клиенту {client_tg_id}")
             try:
-                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/", api_key=api_key)
             except SubscriptionInactiveError:
                 logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
         except Exception as e:
@@ -57,9 +57,9 @@ async def process_event(event: dict, bot):
         
         try:
             await bot.send_message(chat_id=owner_tg_id, text=message, parse_mode="HTML")
-            logger.info(f"Отправлено уведомление о новой записи владельцу {owner_tg_id}")
+            logger.info(f"Отправлено уведомление о новой запись владельцу {owner_tg_id}")
             try:
-                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/", api_key=api_key)
             except SubscriptionInactiveError:
                 logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
         except Exception as e:
@@ -92,7 +92,7 @@ async def process_event(event: dict, bot):
             await bot.send_message(chat_id=owner_tg_id, text=message, parse_mode="HTML")
             logger.info(f"Отправлено уведомление об отмене записи клиентом владельцу {owner_tg_id}")
             try:
-                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/", api_key=api_key)
             except SubscriptionInactiveError:
                 logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
         except Exception as e:
@@ -125,7 +125,7 @@ async def process_event(event: dict, bot):
             await bot.send_message(chat_id=client_tg_id, text=message, parse_mode="HTML")
             logger.info(f"Отправлено уведомление об отмене записи администратором клиенту {client_tg_id}")
             try:
-                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/")
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/", api_key=api_key)
             except SubscriptionInactiveError:
                 logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
         except Exception as e:
@@ -135,19 +135,21 @@ async def process_event(event: dict, bot):
         logger.warning(f"Неизвестный тип события: {event_type}")
 
 
-async def poll_events(bot):
-    """Опрос событий из backend"""
+async def poll_events(bot_manager):
+    """Опрос событий из backend для всех ботов"""
     EVENT_POLL_INTERVAL = bot_config.event_poll_interval
     
     while True:
-        try:
-            events = await api_request("GET", "/api/v1/events/")
-            if isinstance(events, list):
-                for event in events:
-                    await process_event(event, bot)
-        except SubscriptionInactiveError:
-            # Подписка неактивна - просто пропускаем этот цикл, не логируем как ошибку
-            logger.info("Подписка неактивна, пропускаем опрос событий")
-        except Exception as e:
-            logger.error(f"Ошибка получения событий: {e}")
+        for bot_token in bot_manager.get_registered_tokens():
+            try:
+                api_key = bot_manager.get_api_key(bot_token)
+                events = await api_request("GET", "/api/v1/events/", api_key=api_key)
+                if isinstance(events, list):
+                    bot = await bot_manager.get_bot(bot_token)
+                    for event in events:
+                        await process_event(event, bot, api_key)
+            except SubscriptionInactiveError:
+                logger.info("Подписка неактивна для бота", bot_token=bot_token)
+            except Exception as e:
+                logger.error(f"Ошибка получения событий для бота {bot_token}: {e}")
         await asyncio.sleep(EVENT_POLL_INTERVAL)
