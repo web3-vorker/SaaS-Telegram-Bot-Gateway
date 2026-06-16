@@ -11,7 +11,7 @@ from bot.states import BookingStates, AdminStates
 from bot.utils import api_request, get_client_profile, utc_to_local
 from bot.utils.api import SubscriptionInactiveError
 from bot.utils.context import current_api_key
-from bot.keyboards.admin import get_admin_main_keyboard, get_admin_back_keyboard
+from bot.keyboards.admin import get_admin_main_keyboard, get_admin_back_keyboard, get_renew_subscription
 from bot.config.config import bot_config
 
 
@@ -49,9 +49,7 @@ async def send_admin_panel(message: Message, edit: bool = False):
             "<i>(Отправьте ваш Business ID администратору для продления подписки)</i>"
         )
         
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💬 Продлить подписку", url=f"https://t.me/{admin_username}")]
-        ])
+        keyboard = get_renew_subscription()
         
         if edit:
             await message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
@@ -73,6 +71,33 @@ async def cmd_admin(message: Message):
         # Обработка уже в send_admin_panel
         await send_admin_panel(message)
 
+
+@dp.callback_query(F.data == "admin_subscription_info")
+async def admin_subscription_info(callback: CallbackQuery):
+    """Показать информацию о подписке"""
+    await callback.answer()
+    
+    try:
+        subscription_info = await api_request("GET", "/admin/subscription_info/", api_key=current_api_key.get())
+        
+        subscription_plan = subscription_info.get("subscription_plan", "N/A")
+        subscription_expires_text = subscription_info.get("subscription_expires_at")
+        days_left = subscription_info.get("subscription_days_left")
+        days_left_text = f"{days_left} дн." if days_left is not None else "∞"
+
+        if subscription_plan is None:
+            subscription_plan = "Бессрочный"
+
+        text = (
+            f"📊 <b>Информация о подписке</b>\n\n"
+            f"💼 План: {subscription_plan}\n"
+            f"📅 Дата истечения: {subscription_expires_text}\n"
+            f"⏳ Осталось дней: {days_left_text}\n"
+        )
+
+        await callback.message.edit_text(text, reply_markup=get_admin_back_keyboard(), parse_mode="HTML")
+    except SubscriptionInactiveError:
+        await send_admin_panel(callback.message, edit=True)
 
 @dp.callback_query(F.data == "admin_all_appointments")
 async def admin_all_appointments(callback: CallbackQuery):

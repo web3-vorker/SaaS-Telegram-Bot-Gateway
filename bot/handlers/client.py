@@ -461,7 +461,7 @@ async def process_date_selection(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("time_"))
 async def process_time_selection(callback: CallbackQuery, state: FSMContext):
-    """Обработка выбора времени и создание записи"""
+    """Обработка выбора времени"""
     start_time_str = callback.data.split("time_")[1]
     data = await state.get_data()
     

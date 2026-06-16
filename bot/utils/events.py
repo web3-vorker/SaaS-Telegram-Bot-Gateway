@@ -5,6 +5,7 @@ from bot.config.config import bot_config
 from bot.utils.logger import logger
 from bot.utils.api import api_request, SubscriptionInactiveError
 from bot.utils.time_utils import format_time_for_display
+from bot.keyboards.admin import get_renew_subscription
 
 
 async def process_event(event: dict, bot, api_key: str):
@@ -130,9 +131,73 @@ async def process_event(event: dict, bot, api_key: str):
                 logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
         except Exception as e:
             logger.error(f"Ошибка отправки уведомления об отмене записи клиенту {client_tg_id}: {e}")
-    
+
+    # Обработка событий для владельцев бизнеса (предупреждение о истечении подписки)
+    elif event_type == "subscription_expiring_soon":
+        owner_tg_id = payload.get("owner_tg_id")
+        if not owner_tg_id:
+            logger.warning(f"Пропускаем событие subscription_expiring_soon без owner_tg_id: {event}")
+            return
+        
+        expires_at_raw = payload.get("expires_at")
+        expires_at_text = "N/A"
+
+        if expires_at_raw:
+            try:
+                expires_at_dt = datetime.fromisoformat(expires_at_raw)
+                expires_at_text = expires_at_dt.strftime("%d.%m.%Y %H:%M")
+            except ValueError:
+                expires_at_text = expires_at_raw
+
+        message = (
+            f"⚠️ <b>Подписка скоро истекает</b>\n\n"
+            f"📅 Дата истечения: {expires_at_text}\n"
+            f"💼 План: {payload.get('subscription_plan', 'N/A')}\n\n"
+            f"⏳ Осталось всего {payload.get('days_left', 'N/A')} дней до истечения подписки.\n"
+            f"Пожалуйста, продлите подписку, чтобы не потерять доступ к функциям."
+        )
+
+        keyboard = get_renew_subscription()
+
+        try:
+            await bot.send_message(chat_id=owner_tg_id, text=message, reply_markup=keyboard, parse_mode="HTML")
+            logger.info(f"Отправлено уведомление о скоро истекающей подписке владельцу {owner_tg_id}")
+            try:
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/", api_key=api_key)
+            except SubscriptionInactiveError:
+                logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
+        except Exception as e:
+            logger.error(f"Ошибка отправки уведомления о скоро истекающей подписке владельцу {owner_tg_id}: {e}")
+
+    # Обработка событий для владельцев бизнеса (подписка истекла)
+    elif event_type == "subscription_expired":
+        owner_tg_id = payload.get("owner_tg_id")
+        if not owner_tg_id:
+            logger.warning(f"Пропускаем событие subscription_expired без owner_tg_id: {event}")
+            return
+
+        message = (
+            f"❌ <b>Подписка истекла</b>\n\n"
+            f"📅 Дата истечения: {payload.get('expired_at', 'N/A')}\n"
+            f"💼 План: {payload.get('subscription_plan', 'N/A')}\n\n"
+            f"Пожалуйста, продлите подписку, чтобы не потерять доступ к функциям."
+        )
+
+        keyboard = get_renew_subscription()
+
+        try:
+            await bot.send_message(chat_id=owner_tg_id, text=message, reply_markup=keyboard, parse_mode="HTML")
+            logger.info(f"Отправлено уведомление о истекшей подписке владельцу {owner_tg_id}")
+            try:
+                await api_request("POST", f"/api/v1/events/{event['id']}/mark-sent/", api_key=api_key)
+            except SubscriptionInactiveError:
+                logger.info(f"Подписка неактивна, не удалось пометить событие {event['id']} как отправленное")
+        except Exception as e:
+            logger.error(f"Ошибка отправки уведомления о истекшей подписке владельцу {owner_tg_id}: {e}")
+
     else:
         logger.warning(f"Неизвестный тип события: {event_type}")
+
 
 
 async def poll_events(bot_manager):
