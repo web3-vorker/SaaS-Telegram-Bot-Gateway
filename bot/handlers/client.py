@@ -1,11 +1,16 @@
 # Клиентские хендлеры - команды для обычных пользователей
 
 from datetime import datetime, timedelta
+import calendar
 from aiogram import F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 
+from aiogram_uptodate.schemas import (
+    DialogCalendarCallback,
+    DialogCalAct,
+)
 
 from bot.handlers.admin import send_admin_panel
 from bot.init_bot import dp
@@ -15,6 +20,130 @@ from bot.utils import api_request, get_client_profile, utc_to_local, format_time
 from bot.utils.api import SubscriptionInactiveError
 from bot.utils.context import current_owner_tg_id
 from bot.config.config import bot_config
+
+MONTHS_RU = [
+    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"
+]
+
+WEEKDAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+
+
+class SimpleCalendarCallback(DialogCalendarCallback, prefix="simple_cal"):
+    pass
+
+
+class ClientDialogCalendar:
+    ignore_callback = SimpleCalendarCallback(
+        act=DialogCalAct.ignore, year=0, month=0, day=0
+    ).pack()
+    
+    # Month navigation callbacks
+    prev_month_callback = f"prev_month"
+    next_month_callback = f"next_month"
+    cancel_callback = f"cancel"
+    async def start_calendar(
+        self,
+        available_dates: list = None,
+        display_year: int = None,
+        display_month: int = None,
+    ) -> InlineKeyboardMarkup:
+        """Creates simplified calendar showing 1 month with navigation"""
+        
+        if display_year is None:
+            display_year = datetime.now().year
+        if display_month is None:
+            display_month = datetime.now().month
+        
+        kb = []
+        
+        # Show only current month
+        # Month header with Russian month name (centered)
+        month_header = [
+            InlineKeyboardButton(
+                text=f"   {MONTHS_RU[display_month - 1]} {display_year}   ",
+                callback_data=self.ignore_callback
+            )
+        ]
+        kb.append(month_header)
+        
+        # Weekday row
+        weekday_row = [
+            InlineKeyboardButton(text=day, callback_data=self.ignore_callback)
+            for day in WEEKDAYS_RU
+        ]
+        kb.append(weekday_row)
+        
+        # Days in month
+        month_cal = calendar.monthcalendar(display_year, display_month)
+        for week in month_cal:
+            week_row = []
+            for day in week:
+                if day == 0:
+                    week_row.append(
+                        InlineKeyboardButton(text=" ", callback_data=self.ignore_callback)
+                    )
+                else:
+                    date_str = f"{display_year:04d}-{display_month:02d}-{day:02d}"
+                    is_available = not available_dates or date_str in available_dates
+                    
+                    if is_available:
+                        week_row.append(
+                            InlineKeyboardButton(
+                                text=str(day),
+                                callback_data=SimpleCalendarCallback(
+                                    act=DialogCalAct.day, year=display_year, month=display_month, day=day
+                                ).pack()
+                            )
+                        )
+                    else:
+                        week_row.append(
+                            InlineKeyboardButton(
+                                text="Занято",
+                                callback_data=self.ignore_callback
+                            )
+                        )
+            kb.append(week_row)
+        
+        # Navigation buttons (Previous and Next month)
+        nav_row = [
+            InlineKeyboardButton(text="◀", callback_data=self.prev_month_callback),
+            InlineKeyboardButton(text="▶", callback_data=self.next_month_callback),
+        ]
+        kb.append(nav_row)
+        
+        # Back button
+        kb.append([InlineKeyboardButton(text="◀️ Назад", callback_data=self.cancel_callback)])
+        
+        return InlineKeyboardMarkup(row_width=7, inline_keyboard=kb)
+
+
+class ClientDialogTimeSheet:
+    async def start_timesheet(
+        self,
+        available_times: list = None,
+    ) -> InlineKeyboardMarkup:
+        kb = []
+        row = []
+        for idx, time_str in enumerate(available_times or []):
+            row.append(
+                InlineKeyboardButton(
+                    text=time_str,
+                    callback_data=f"time_slot_{idx}",
+                )
+            )
+            if len(row) == 4:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+        # Add cancel button
+        kb.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel_timesheet")])
+        return InlineKeyboardMarkup(row_width=4, inline_keyboard=kb)
+
+
+calendar_picker = ClientDialogCalendar()
+timesheet_picker = ClientDialogTimeSheet()
 
 
 @dp.message(Command("start"))
@@ -299,189 +428,283 @@ async def process_staff_selection(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         return
     
-    # Сохраняем все дни в состоянии
-    await state.update_data(all_free_days=free_days)
-    
-    # Показываем первую страницу
-    await show_date_page(callback.message, state, page=0, edit=True)
+    available_dates = []
+    for day in free_days:
+        if isinstance(day, dict):
+            date_value = day.get("date")
+        else:
+            date_value = str(day)
+        if date_value:
+            available_dates.append(date_value)
+
+    # Сохраняем нормализованные доступные даты и навигационное состояние
+    now = datetime.now()
+    if now.month == 12:
+        max_month = 1
+        max_year = now.year + 1
+    else:
+        max_month = now.month + 1
+        max_year = now.year
+
+    await state.update_data(
+        available_dates=available_dates,
+        calendar_month=now.month,
+        calendar_year=now.year,
+        min_calendar_month=now.month,
+        min_calendar_year=now.year,
+        max_calendar_month=max_month,
+        max_calendar_year=max_year,
+    )
+
+    keyboard = await calendar_picker.start_calendar(
+        available_dates=available_dates,
+        display_year=now.year,
+        display_month=now.month,
+    )
+
+    await callback.message.edit_text(
+        "Выберите день для записи:",
+        reply_markup=keyboard,
+    )
     await state.set_state(BookingStates.choosing_date)
 
 
-async def show_date_page(message: Message, state: FSMContext, page: int = 0, edit: bool = False):
-    """Показать страницу с датами"""
+@dp.callback_query(F.data == "prev_month")
+async def handle_prev_month(callback: CallbackQuery, state: FSMContext):
+    """Handle previous month navigation"""
     data = await state.get_data()
-    all_free_days = data.get("all_free_days", [])
+    current_month = data.get("calendar_month", datetime.now().month)
+    current_year = data.get("calendar_year", datetime.now().year)
+    min_month = data.get("min_calendar_month", datetime.now().month)
+    min_year = data.get("min_calendar_year", datetime.now().year)
+    available_dates = data.get("available_dates", [])
     
-    if not all_free_days:
-        text = "К сожалению, на ближайший месяц нет свободных слотов."
-        if edit:
-            await message.edit_text(text)
-        else:
-            await message.answer(text)
-        await state.clear()
-        return
-    
-    max_days = 14
-    
-    # Вычисляем диапазон для текущей страницы
-    start_idx = page * max_days
-    end_idx = start_idx + max_days
-    page_days = all_free_days[start_idx:end_idx]
-    
-    if not page_days:
-        # Если страница пустая, возвращаемся на предыдущую
-        if page > 0:
-            await show_date_page(message, state, page - 1, edit)
-        return
-    
-    # Создаем клавиатуру с днями
-    keyboard_buttons = []
-    row = []
-    for day in page_days:
-        if isinstance(day, dict):
-            date_str = day.get("date")
-            slots_count = day.get("slots_count", day.get("slots", "?"))
-        else:
-            date_str = str(day)
-            slots_count = "?"
-        
-        if not date_str:
-            continue
-        
-        try:
-            date_obj = datetime.strptime(date_str, "%Y-%m-%d")
-        except (ValueError, TypeError):
-            continue
-        
-        day_name = date_obj.strftime("%A")
-        day_names_ru = {
-            "Monday": "Пн", "Tuesday": "Вт", "Wednesday": "Ср",
-            "Thursday": "Чт", "Friday": "Пт", "Saturday": "Сб", "Sunday": "Вс"
-        }
-        day_name_short = day_names_ru.get(day_name, day_name)
-        
-        text = f"{date_obj.strftime('%d.%m')} {day_name_short} ({slots_count} сл.)"
-        row.append(InlineKeyboardButton(text=text, callback_data=f"date_{date_str}"))
-        
-        if len(row) == 2:
-            keyboard_buttons.append(row)
-            row = []
-    
-    if row:
-        keyboard_buttons.append(row)
-    
-    # Добавляем кнопки навигации
-    nav_row = []
-    if page > 0:
-        nav_row.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"date_page_{page - 1}"))
-    
-    # Проверяем, есть ли еще дни
-    if end_idx < len(all_free_days):
-        nav_row.append(InlineKeyboardButton(text="Вперед ➡️", callback_data=f"date_page_{page + 1}"))
-    
-    if nav_row:
-        keyboard_buttons.append(nav_row)
-    
-    # Добавляем кнопку отмены
-    keyboard_buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")])
-    
-    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-    
-    # Формируем текст с информацией о странице
-    total_days = len(all_free_days)
-    showing_from = start_idx + 1
-    showing_to = min(end_idx, total_days)
-    text = f"Выберите дату (показаны {showing_from}-{showing_to} из {total_days} дней):"
-    
-    if edit:
-        await message.edit_text(text, reply_markup=keyboard)
+    # Move to previous month
+    if current_month == 1:
+        current_month = 12
+        current_year -= 1
     else:
-        await message.answer(text, reply_markup=keyboard)
-
-
-@dp.callback_query(F.data.startswith("date_page_"))
-async def process_date_page_navigation(callback: CallbackQuery, state: FSMContext):
-    """Обработка навигации по страницам дат"""
+        current_month -= 1
+    
+    # Prevent going before minimum month
+    nav_date = datetime(current_year, current_month, 1)
+    min_date = datetime(min_year, min_month, 1)
+    if nav_date < min_date:
+        await callback.answer("Нельзя выбирать даты раньше этого месяца")
+        return
+    
+    await state.update_data(calendar_month=current_month, calendar_year=current_year)
+    
+    keyboard = await calendar_picker.start_calendar(
+        available_dates=available_dates,
+        display_year=current_year,
+        display_month=current_month,
+    )
+    await callback.message.edit_reply_markup(reply_markup=keyboard)
     await callback.answer()
-    page = int(callback.data.split("_")[2])
-    await state.update_data(date_page=page)
-    await show_date_page(callback.message, state, page, edit=True)
 
 
-@dp.callback_query(F.data.startswith("date_") & ~F.data.startswith("date_page_"))
-async def process_date_selection(callback: CallbackQuery, state: FSMContext):
-    """Обработка выбора даты"""
-    date_str = callback.data.split("_")[1]
-    await state.update_data(date=date_str)
-    
+@dp.callback_query(F.data == "next_month")
+async def handle_next_month(callback: CallbackQuery, state: FSMContext):
+    """Handle next month navigation"""
     data = await state.get_data()
-    staff_id = data["staff_id"]
-    service_id = data.get("service_id")
-    if not service_id:
-        await callback.message.edit_text("Ошибка: не выбрана услуга.")
-        await state.clear()
+    current_month = data.get("calendar_month", datetime.now().month)
+    current_year = data.get("calendar_year", datetime.now().year)
+    min_month = data.get("min_calendar_month", datetime.now().month)
+    min_year = data.get("min_calendar_year", datetime.now().year)
+    max_month = data.get("max_calendar_month")
+    max_year = data.get("max_calendar_year")
+    available_dates = data.get("available_dates", [])
+    
+    if max_month is None or max_year is None:
+        now = datetime.now()
+        max_year = now.year
+        max_month = now.month + 1 if now.month < 12 else 1
+        if max_month == 1:
+            max_year += 1
+    
+    # Move to next month
+    if current_month == 12:
+        current_month = 1
+        current_year += 1
+    else:
+        current_month += 1
+    
+    # Limit navigation to current month + 1 month ahead
+    nav_date = datetime(current_year, current_month, 1)
+    max_date = datetime(max_year, max_month, 1)
+    if nav_date > max_date:
+        await callback.answer("Запись возможна только на 1 месяц вперед")
         return
     
-    # Получаем свободные слоты с service_id
-    try:
-        free_slots = await api_request(
-            "GET",
-            f"/api/v1/staffs/{staff_id}/free-slots/",
-            params={"date": date_str, "service_id": service_id}
-        )
-    except Exception as e:
-        await callback.message.edit_text(f"Ошибка при получении слотов: {str(e)}")
-        await state.clear()
-        return
+    await state.update_data(calendar_month=current_month, calendar_year=current_year)
     
-    if not free_slots:
-        await callback.message.edit_text("К сожалению, на эту дату нет свободных слотов.")
-        await state.clear()
-        return
-    
-    # Создаем клавиатуру со временем
-    buttons = []
-    for slot in free_slots:
-        # slot приходит в ISO формате с UTC, например "2025-05-30T09:00:00"
-        dt = datetime.fromisoformat(slot)
-        # Конвертируем UTC время в локальное для отображения
-        local_dt = utc_to_local(dt)
-        buttons.append([InlineKeyboardButton(
-            text=local_dt.strftime('%H:%M'),
-            callback_data=f"time_{slot}"
-        )])
-    
-    # Добавляем кнопку отмены
-    buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")])
-    
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await callback.message.edit_text("Выберите время:", reply_markup=keyboard)
-    await state.set_state(BookingStates.choosing_time)
+    keyboard = await calendar_picker.start_calendar(
+        available_dates=available_dates,
+        display_year=current_year,
+        display_month=current_month,
+    )
+    await callback.message.edit_reply_markup(reply_markup=keyboard)
+    await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("time_"))
-async def process_time_selection(callback: CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data == "cancel")
+async def handle_calendar_cancel(callback: CallbackQuery, state: FSMContext):
+    """Handle calendar cancel"""
+    await callback.message.edit_text(
+        "Выбор даты отменён.",
+        reply_markup=get_client_main_menu(),
+    )
+    await state.clear()
+
+
+@dp.callback_query(SimpleCalendarCallback.filter())
+async def process_calendar_selection(callback: CallbackQuery, callback_data: SimpleCalendarCallback, state: FSMContext):
+    """Обработка выбора даты в календаре"""
+    if callback_data.act == DialogCalAct.ignore:
+        await callback.answer(cache_time=60)
+        return
+
+    if callback_data.act == DialogCalAct.day:
+        selected_date = datetime(
+            int(callback_data.year),
+            int(callback_data.month),
+            int(callback_data.day),
+        ).strftime("%Y-%m-%d")
+        await state.update_data(date=selected_date)
+
+        data = await state.get_data()
+        staff_id = data.get("staff_id")
+        service_id = data.get("service_id")
+        if not service_id or not staff_id:
+            await callback.message.edit_text("Ошибка: не выбрана услуга или мастер.")
+            await state.clear()
+            return
+
+        try:
+            free_slots = await api_request(
+                "GET",
+                f"/api/v1/staffs/{staff_id}/free-slots/",
+                params={"date": selected_date, "service_id": service_id},
+            )
+        except Exception as e:
+            await callback.message.edit_text(f"Ошибка при получении слотов: {str(e)}")
+            await state.clear()
+            return
+
+        if not free_slots:
+            await callback.message.edit_text("К сожалению, на эту дату нет свободных слотов.")
+            await state.clear()
+            return
+
+        if isinstance(free_slots, dict) and "detail" in free_slots:
+            await callback.message.edit_text(f"Ошибка: {free_slots['detail']}")
+            await state.clear()
+            return
+
+        times = []
+        time_values = []  # Store ISO datetime values
+        for slot in free_slots:
+            slot_value = None
+            if isinstance(slot, dict):
+                if slot.get("status") == "busy":
+                    continue
+                slot_value = slot.get("start_time") or slot.get("time") or slot.get("slot")
+            else:
+                slot_value = slot
+
+            if not slot_value:
+                continue
+
+            dt = None
+            try:
+                dt = datetime.fromisoformat(str(slot_value))
+            except Exception:
+                continue
+
+            local_dt = utc_to_local(dt)
+            times.append(local_dt.strftime("%H:%M"))
+            time_values.append(str(slot_value))  # Store original ISO value
+
+        if not times:
+            await callback.message.edit_text("К сожалению, на эту дату нет свободных слотов.")
+            await state.clear()
+            return
+
+        await state.update_data(available_times=times, available_slots=time_values)
+        keyboard = await timesheet_picker.start_timesheet(available_times=times)
+        await callback.message.edit_text("Выберите время:", reply_markup=keyboard)
+        await state.set_state(BookingStates.choosing_time)
+        return
+
+
+@dp.callback_query(F.data == "cancel_timesheet")
+async def handle_timesheet_cancel(callback: CallbackQuery, state: FSMContext):
+    """Handle timesheet cancel - go back to calendar"""
+    data = await state.get_data()
+    available_dates = data.get("available_dates", [])
+    display_year = data.get("calendar_year", datetime.now().year)
+    display_month = data.get("calendar_month", datetime.now().month)
+    
+    keyboard = await calendar_picker.start_calendar(
+        available_dates=available_dates,
+        display_year=display_year,
+        display_month=display_month,
+    )
+    await callback.message.edit_text(
+        "Выберите день для записи:",
+        reply_markup=keyboard,
+    )
+    await state.set_state(BookingStates.choosing_date)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("time_slot_"))
+async def process_timesheet_selection(callback: CallbackQuery, state: FSMContext):
     """Обработка выбора времени"""
-    start_time_str = callback.data.split("time_")[1]
+    await callback.answer()
+    
+    try:
+        slot_idx = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.message.edit_text("Ошибка при выборе времени.")
+        await state.clear()
+        return
+
     data = await state.get_data()
-    
-    # Получаем длительность услуги
+    available_times = data.get("available_times", [])
+    available_slots = data.get("available_slots", [])
     duration_minutes = data.get("duration_minutes", 60)
-    
-    start_time = datetime.fromisoformat(start_time_str)
+
+    if slot_idx >= len(available_slots):
+        await callback.message.edit_text("Ошибка: неверный индекс времени.")
+        await state.clear()
+        return
+
+    start_time_str = available_slots[slot_idx]
+
+    try:
+        start_time = datetime.fromisoformat(str(start_time_str))
+    except Exception as e:
+        await callback.message.edit_text(f"Ошибка при выборе времени: {str(e)}")
+        await state.clear()
+        return
+
     end_time = start_time + timedelta(minutes=duration_minutes)
-    
-    # Сохраняем время и переходим к вводу имени
+
     await state.update_data(
         start_time=start_time.isoformat(),
-        end_time=end_time.isoformat()
+        end_time=end_time.isoformat(),
     )
 
     await callback.message.edit_text(
         "Введите ваше имя для записи:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")]])
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")]]
+        ),
     )
     await state.set_state(BookingStates.entering_name)
+    return
 
 
 @dp.message(BookingStates.entering_name)
