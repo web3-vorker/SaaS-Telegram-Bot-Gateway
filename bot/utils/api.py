@@ -92,6 +92,9 @@ async def api_request(method: str, endpoint: str, data: dict = None, params: dic
                         if response.status == 429:
                             logger.warning(f"Rate limit exceeded for {endpoint}")
                             raise Exception("RATE_LIMIT")
+                        if response.status == 409:
+                            logger.warning(f"Appointment limit reached for {endpoint}")
+                            raise Exception("APPOINTMENT_LIMIT_REACHED")
                         if response.status == 401:
                             logger.error(f"Unauthorized request to {endpoint}")
                             raise Exception("UNAUTHORIZED")
