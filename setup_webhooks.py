@@ -9,25 +9,27 @@ import asyncio
 import aiohttp
 import os
 import argparse
-from bot.config.gateway_config import gateway_config
+from bot.bot_manager import bot_manager
+from bot.db.session import SessionFactory, dispose_engine
 
 
 async def set_webhooks(ngrok_url: str):
     if not ngrok_url:
         raise SystemExit("NGROK URL is required")
 
-    async with aiohttp.ClientSession() as session:
-        for token in list(gateway_config.bot_token_map.keys()):
-            # Формируем URL по формату /tg/{TOKEN}
-            webhook_url = f"{ngrok_url.rstrip('/')}/tg/{token}"
-            api_url = f"https://api.telegram.org/bot{token}/setWebhook"
-            payload = {"url": webhook_url}
+    async with SessionFactory() as db_session:
+        await bot_manager.initialize(db_session)
+        for token in bot_manager.get_registered_tokens():
+            bot_info = bot_manager.get_bot_info(token)
+            bot = await bot_manager.get_bot(token)
+            webhook_url = f"{ngrok_url.rstrip('/')}/webhook/{bot_info.bot_tg_id}"
             try:
-                async with session.post(api_url, json=payload, timeout=30) as resp:
-                    data = await resp.json()
-                    print(f"Token {token[:20]}... -> {data}")
-            except Exception as e:
-                print(f"Failed to set webhook for {token[:20]}: {e}")
+                await bot.set_webhook(webhook_url)
+                print(f"Bot {bot_info.bot_tg_id} -> {webhook_url}")
+            except Exception as exc:
+                print(f"Failed to set webhook for bot {bot_info.bot_tg_id}: {exc}")
+    await bot_manager.close_all()
+    await dispose_engine()
 
 
 def main():

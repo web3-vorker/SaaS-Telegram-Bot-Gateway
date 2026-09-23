@@ -10,7 +10,7 @@ from bot.utils import api_request
 from bot.utils.api import get_client_profile
 
 
-def friendly_error_text(prefix: str = "Не получилось выполнить действие") -> str:
+def error_text(prefix: str = "Не получилось выполнить действие") -> str:
     return (
         f"❌ <b>{prefix}</b>\n\n"
         "Похоже, что-то пошло не так. Попробуйте ещё раз через минуту."
@@ -109,7 +109,7 @@ async def admin_add_service_description(message: Message, state: FSMContext):
         client_data = await get_client_profile(message.from_user.id, message.from_user.first_name)
         business_id = client_data["client"]["business_id"]
     except Exception as e:
-        await message.answer(friendly_error_text("Не получилось определить ваш бизнес"), parse_mode="HTML")
+        await message.answer(error_text("Не получилось определить ваш бизнес"), parse_mode="HTML")
         await state.clear()
         return
 
@@ -143,7 +143,7 @@ async def admin_add_service_description(message: Message, state: FSMContext):
         if "RATE_LIMIT" in str(e):
             await message.answer("⏳ Слишком много запросов. Подождите немного.")
         else:
-            await message.answer(friendly_error_text("Не получилось создать услугу"), parse_mode="HTML")
+            await message.answer(error_text("Не получилось создать услугу"), parse_mode="HTML")
         await state.clear()
 
 
@@ -154,7 +154,7 @@ async def admin_delete_service_start(callback: CallbackQuery):
     try:
         services = await api_request("GET", "/admin/services/")
     except Exception as e:
-        await callback.message.edit_text(friendly_error_text("Не получилось загрузить услуги"), parse_mode="HTML")
+        await callback.message.edit_text(error_text("Не получилось загрузить услуги"), parse_mode="HTML")
         return
 
     if not services:
@@ -180,7 +180,7 @@ async def admin_delete_service_start(callback: CallbackQuery):
     )
 
 
-@dp.callback_query(F.data.startswith("delete_service_"))
+@dp.callback_query(F.data.regexp(r"^delete_service_\d+$"))
 async def admin_delete_service_confirm_screen(callback: CallbackQuery):
     """Показать подтверждение перед удалением услуги"""
     await callback.answer()
@@ -194,7 +194,7 @@ async def admin_delete_service_confirm_screen(callback: CallbackQuery):
 
     if not service:
         await callback.message.edit_text(
-            friendly_error_text("Эта услуга уже не существует"),
+            error_text("Эта услуга уже не существует"),
             parse_mode="HTML"
         )
         return
@@ -239,4 +239,4 @@ async def admin_delete_service_confirm(callback: CallbackQuery):
         if "RATE_LIMIT" in str(e):
             await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.")
         else:
-            await callback.message.edit_text(friendly_error_text("Не получилось удалить услугу"), parse_mode="HTML")
+            await callback.message.edit_text(error_text("Не получилось удалить услугу"), parse_mode="HTML")

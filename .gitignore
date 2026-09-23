@@ -5,4 +5,8 @@
 for_gpt_builder.py
 for_gpt.py
 __pycache__
+*.db
+*.sqlite
+*.sqlite3
+alembic.ini.local
 __init__.py

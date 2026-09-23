@@ -1,4 +1,5 @@
 import asyncio
+import html
 from datetime import datetime, timedelta
 
 from bot.config.config import bot_config
@@ -8,10 +9,13 @@ from bot.utils.time_utils import format_time_for_display
 from bot.keyboards.admin import get_renew_subscription
 
 
-async def process_event(event: dict, bot, api_key: str):
+async def process_event(event: dict, bot, api_key: str, timezone_offset: int | None = None):
     """Обработка событий из backend"""
     payload = event.get("payload") or {}
     event_type = event.get("type")
+
+    def safe(value) -> str:
+        return html.escape(str(value if value is not None else "N/A"))
     
     # Обработка событий для клиентов (напоминания)
     if event_type == "appointment_reminder":
@@ -42,17 +46,20 @@ async def process_event(event: dict, bot, api_key: str):
         # Преобразуем время из UTC в локальное с учетом смещения
         time_str = payload.get('time', 'N/A')
         if time_str != 'N/A':
-            time_display = format_time_for_display(time_str, bot_config.utc_offset_hours)
+            time_display = format_time_for_display(
+                time_str,
+                bot_config.utc_offset_hours if timezone_offset is None else timezone_offset,
+            )
         else:
             time_display = 'N/A'
 
         
         message = (
             f"🆕 <b>Новая запись!</b>\n\n"
-            f"👤 Клиент: {payload.get('client_name', 'N/A')}\n"
-            f"✂️ Услуга: {payload.get('service_name', 'N/A')}\n"
-            f"👨‍💼 Сотрудник: {payload.get('staff_name', 'N/A')}\n"
-            f"📅 Дата: {payload.get('date', 'N/A')}\n"
+            f"👤 Клиент: {safe(payload.get('client_name'))}\n"
+            f"✂️ Услуга: {safe(payload.get('service_name'))}\n"
+            f"👨‍💼 Сотрудник: {safe(payload.get('staff_name'))}\n"
+            f"📅 Дата: {safe(payload.get('date'))}\n"
             f"⏰ Время: {time_display}\n"
         )
         
@@ -76,16 +83,19 @@ async def process_event(event: dict, bot, api_key: str):
         # Преобразуем время из UTC в локальное с учетом смещения
         time_str = payload.get('time', 'N/A')
         if time_str != 'N/A':
-            time_display = format_time_for_display(time_str, bot_config.utc_offset_hours)
+            time_display = format_time_for_display(
+                time_str,
+                bot_config.utc_offset_hours if timezone_offset is None else timezone_offset,
+            )
         else:
             time_display = 'N/A'
         
         message = (
             f"❌ <b>Запись отменена клиентом</b>\n\n"
-            f"👤 Клиент: {payload.get('client_name', 'N/A')}\n"
-            f"💼 Услуга: {payload.get('service_name', 'N/A')}\n"
-            f"✂️ Мастер: {payload.get('staff_name', 'N/A')}\n"
-            f"📅 Дата: {payload.get('date', 'N/A')}\n"
+            f"👤 Клиент: {safe(payload.get('client_name'))}\n"
+            f"💼 Услуга: {safe(payload.get('service_name'))}\n"
+            f"✂️ Мастер: {safe(payload.get('staff_name'))}\n"
+            f"📅 Дата: {safe(payload.get('date'))}\n"
             f"⏰ Время: {time_display}"
         )
         
@@ -109,16 +119,19 @@ async def process_event(event: dict, bot, api_key: str):
         # Преобразуем время из UTC в локальное с учетом смещения
         time_str = payload.get('time', 'N/A')
         if time_str != 'N/A':
-            time_display = format_time_for_display(time_str, bot_config.utc_offset_hours)
+            time_display = format_time_for_display(
+                time_str,
+                bot_config.utc_offset_hours if timezone_offset is None else timezone_offset,
+            )
         else:
             time_display = 'N/A'
 
         message = (
             f"❌ <b>Ваша запись отменена</b>\n\n"
-            f"📅 Дата: {payload.get('date', 'N/A')}\n"
+            f"📅 Дата: {safe(payload.get('date'))}\n"
             f"⏰ Время: {time_display}\n"
-            f"💼 Услуга: {payload.get('service_name', 'N/A')}\n"
-            f"✂️ Мастер: {payload.get('staff_name', 'N/A')}\n\n"
+            f"💼 Услуга: {safe(payload.get('service_name'))}\n"
+            f"✂️ Мастер: {safe(payload.get('staff_name'))}\n\n"
             f"Если у вас есть вопросы, свяжитесь с нами."
         )
         
@@ -151,9 +164,9 @@ async def process_event(event: dict, bot, api_key: str):
 
         message = (
             f"⚠️ <b>Подписка скоро истекает</b>\n\n"
-            f"📅 Дата истечения: {expires_at_text}\n"
-            f"💼 План: {payload.get('subscription_plan', 'N/A')}\n\n"
-            f"⏳ Осталось всего {payload.get('days_left', 'N/A')} дней до истечения подписки.\n"
+            f"📅 Дата истечения: {safe(expires_at_text)}\n"
+            f"💼 План: {safe(payload.get('subscription_plan'))}\n\n"
+            f"⏳ Осталось всего {safe(payload.get('days_left'))} дней до истечения подписки.\n"
             f"Пожалуйста, продлите подписку, чтобы не потерять доступ к функциям."
         )
 
@@ -178,8 +191,8 @@ async def process_event(event: dict, bot, api_key: str):
 
         message = (
             f"❌ <b>Подписка истекла</b>\n\n"
-            f"📅 Дата истечения: {payload.get('expired_at', 'N/A')}\n"
-            f"💼 План: {payload.get('subscription_plan', 'N/A')}\n\n"
+            f"📅 Дата истечения: {safe(payload.get('expired_at'))}\n"
+            f"💼 План: {safe(payload.get('subscription_plan'))}\n\n"
             f"Пожалуйста, продлите подписку, чтобы не потерять доступ к функциям."
         )
 
@@ -212,7 +225,12 @@ async def poll_events(bot_manager):
                 if isinstance(events, list):
                     bot = await bot_manager.get_bot(bot_token)
                     for event in events:
-                        await process_event(event, bot, api_key)
+                        await process_event(
+                            event,
+                            bot,
+                            api_key,
+                            bot_manager.get_timezone_offset(bot_token),
+                        )
             except SubscriptionInactiveError:
                 logger.info("Подписка неактивна для бота", bot_token=bot_token)
             except Exception as e:

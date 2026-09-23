@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import calendar
+import html
 from aiogram import F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -856,9 +857,10 @@ async def process_name_entry(message: Message, state: FSMContext):
 
     # Сохраняем имя и переходим к запросу телефона
     await state.update_data(client_name=client_name)
+    safe_client_name = html.escape(client_name)
 
     await message.answer(
-        f"📞 <b>Спасибо, {client_name}!</b>\n\n"
+        f"📞 <b>Спасибо, {safe_client_name}!</b>\n\n"
         f"Теперь введите номер телефона для связи:\n"
         f"Например: +79991234567",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")]]),

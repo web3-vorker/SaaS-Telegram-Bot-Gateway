@@ -132,7 +132,7 @@ async def admin_delete_staff_start(callback: CallbackQuery):
     )
 
 
-@dp.callback_query(F.data.startswith("delete_staff_"))
+@dp.callback_query(F.data.regexp(r"^delete_staff_\d+$"))
 async def admin_delete_staff_confirm_screen(callback: CallbackQuery):
     """Показать подтверждение перед удалением сотрудника"""
     await callback.answer()

@@ -2,14 +2,16 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 import os
 
-load_dotenv()
+_env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
+if os.path.exists(_env_path):
+    load_dotenv(_env_path)
+else:
+    load_dotenv()
 
 @dataclass
 class BotConfig:
     """Configuration for the Telegram bot"""
 
-    telegram_bot_token: str | None = None
-    api_key: str | None = None
     event_poll_interval: int = 30
     api_url: str | None = os.getenv("API_URL")
     admin_username: str | None = os.getenv("ADMIN_TG_USERNAME")
@@ -20,8 +22,6 @@ class BotConfig:
     def from_env(cls) -> "BotConfig":
         """Create bot config from environment variables"""
         return cls(
-            telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN"),
-            api_key=os.getenv("BOT_API_KEY"),
             event_poll_interval=int(os.getenv("EVENT_POLL_INTERVAL", "30")),
         )
 

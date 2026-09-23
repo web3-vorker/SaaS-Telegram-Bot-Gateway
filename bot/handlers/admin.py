@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import hashlib
+import html
 from aiogram import F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -989,8 +990,9 @@ async def admin_book_enter_name(message: Message, state: FSMContext):
         return
 
     await state.update_data(client_name=client_name)
+    safe_client_name = html.escape(client_name)
     await message.answer(
-        f"📞 <b>Имя: {client_name}</b>\n\nВведите номер телефона клиента:\nНапример: +79991234567",
+        f"📞 <b>Имя: {safe_client_name}</b>\n\nВведите номер телефона клиента:\nНапример: +79991234567",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="admin_book_cancel")]]),
         parse_mode="HTML"
     )
@@ -1080,6 +1082,7 @@ async def admin_book_enter_phone(message: Message, state: FSMContext):
     end_dt = datetime.fromisoformat(end_time)
     start_local = utc_to_local(start_dt)
     end_local = utc_to_local(end_dt)
+    safe_client_name = html.escape(str(client_name or ""))
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📋 К записям", callback_data="admin_all_appointments")],
@@ -1090,7 +1093,7 @@ async def admin_book_enter_phone(message: Message, state: FSMContext):
         f"✅ <b>Готово! Запись создана</b>\n\n"
         f"✂️ Услуга: {result['service']['name']}\n"
         f"👤 Мастер: {result['staff']['name']}\n"
-        f"🙋 Клиент: {client_name}\n"
+        f"🙋 Клиент: {safe_client_name}\n"
         f"📅 Дата: {start_local.strftime('%d.%m.%Y')}\n"
         f"⏰ Время: {start_local.strftime('%H:%M')}–{end_local.strftime('%H:%M')}",
         reply_markup=keyboard,

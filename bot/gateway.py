@@ -1,4 +1,5 @@
 import asyncio
+import uvicorn
 from aiogram.types import Update
 from .init_bot import dp
 from .bot_manager import bot_manager
@@ -8,9 +9,18 @@ import bot.handlers.admin  # noqa: F401
 import bot.handlers.staff  # noqa: F401
 import bot.handlers.services  # noqa: F401
 from .utils.logger import logger
+from .db.session import SessionFactory, dispose_engine
+from .runtime_api import app as runtime_app
 
 
-async def poll_bot_updates(bot, bot_token: str, api_key: str, owner_tg_id: int | None, bot_index: int):
+async def poll_bot_updates(
+    bot,
+    bot_token: str,
+    api_key: str,
+    owner_tg_id: int | None,
+    timezone_offset: int | None,
+    bot_index: int,
+):
     """
     Получает обновления от одного бота и передаёт их в dispatcher.
     Работает параллельно с другими ботами (не блокирует).
@@ -35,6 +45,7 @@ async def poll_bot_updates(bot, bot_token: str, api_key: str, owner_tg_id: int |
                             bot_token=bot_token,
                             api_key=api_key,
                             owner_tg_id=owner_tg_id,
+                            timezone_offset=timezone_offset,
                         )
                 else:
                     # Если нет обновлений, небольшая задержка чтобы не молотить API
@@ -55,55 +66,55 @@ async def poll_bot_updates(bot, bot_token: str, api_key: str, owner_tg_id: int |
 
 
 async def main() -> None:
-    bots = await bot_manager.get_bots()
-    logger.info("gateway_bots_loaded", count=len(bots), bot_tokens=[bot.token[:20] for bot in bots])
-    
-    if not bots:
+    async with SessionFactory() as session:
+        await bot_manager.initialize(session)
+
+    async def start_polling_for_info(bot_info):
+        bot = await bot_manager.get_bot(bot_info.bot_token)
+        await poll_bot_updates(
+            bot,
+            bot_token=bot_info.bot_token,
+            api_key=bot_info.api_key,
+            owner_tg_id=bot_info.owner_tg_id,
+            timezone_offset=bot_info.timezone_offset_hours,
+            bot_index=bot_info.bot_tg_id or 0,
+        )
+
+    bot_manager.configure_polling(start_polling_for_info)
+    await bot_manager.start_registered_bots()
+    logger.info("gateway_bots_loaded", count=len(bot_manager.get_registered_tokens()))
+
+    runtime_server = uvicorn.Server(
+        uvicorn.Config(
+            runtime_app,
+            host=bot_manager.config.runtime_host,
+            port=bot_manager.config.runtime_port,
+            log_level="warning",
+        )
+    )
+    runtime_task = asyncio.create_task(runtime_server.serve())
+
+    if not bot_manager.get_registered_tokens():
         raise RuntimeError("No bot tokens configured for Gateway")
 
-    logger.info("gateway_starting", bot_count=len(bots))
+    logger.info("gateway_starting", bot_count=len(bot_manager.get_registered_tokens()))
 
     # Запускаем polling событий из backend
     event_task = asyncio.create_task(poll_events(bot_manager))
     
-    # Создаём задачи polling для всех ботов одновременно
-    polling_tasks = []
-    for idx, bot in enumerate(bots):
-        logger.info("creating_polling_task", bot_index=idx)
-        try:
-            task = asyncio.create_task(
-                poll_bot_updates(
-                    bot,
-                    bot_token=bot.token,
-                    api_key=bot_manager.get_api_key(bot.token),
-                    owner_tg_id=bot_manager.get_owner_tg_id(bot.token),
-                    bot_index=idx,
-                )
-            )
-            polling_tasks.append(task)
-            logger.info("polling_task_created", bot_index=idx)
-        except Exception as e:
-            logger.error("failed_to_create_polling_task", token=bot.token[:20], error=str(e), exc_info=True)
-    
-    logger.info("all_polling_tasks_created", count=len(polling_tasks))
-
     try:
-        # Запускаем все polling'и одновременно
-        results = await asyncio.gather(*polling_tasks, return_exceptions=True)
-        for idx, result in enumerate(results):
-            if isinstance(result, Exception):
-                logger.error("polling_task_failed", task_index=idx, error=str(result), exc_info=result)
+        await bot_manager.wait_for_polling()
     except asyncio.CancelledError:
         logger.info("asyncio_gather_cancelled")
     except Exception as e:
         logger.error("asyncio_gather_error", error=str(e), exc_info=True)
     finally:
+        runtime_server.should_exit = True
+        await runtime_task
         # Останавливаем все задачи при выходе
         event_task.cancel()
-        for task in polling_tasks:
-            if not task.done():
-                task.cancel()
         await bot_manager.close_all()
+        await dispose_engine()
 
 
 if __name__ == "__main__":
