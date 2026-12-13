@@ -27,7 +27,10 @@ class APIRequestError(Exception):
         super().__init__(self.message)
 
 
-async def _handle_api_response(response: aiohttp.ClientResponse):
+async def _handle_api_response(
+    response: aiohttp.ClientResponse,
+    expected_statuses: tuple[int, ...] = (200,),
+):
     if response.status == 429:
         logger.warning(f"Rate limit exceeded for {response.url}")
         raise APIRequestError("RATE_LIMIT", status=response.status)
@@ -62,13 +65,21 @@ async def _handle_api_response(response: aiohttp.ClientResponse):
         logger.warning(f"Forbidden access to {response.url}: {error_text}")
         raise APIRequestError("FORBIDDEN", status=response.status)
     
-    if response.status != 200:
+    if response.status not in expected_statuses:
         error_text = await response.text()
         logger.error(f"API error {response.status} for {response.url}: {error_text}")
         raise APIRequestError("API_ERROR", status=response.status)
 
 
-async def api_request(method: str, endpoint: str, data: dict = None, params: dict = None, api_key: str | None = None):
+async def api_request(
+    method: str,
+    endpoint: str,
+    data: dict = None,
+    params: dict = None,
+    api_key: str | None = None,
+    headers: dict[str, str] | None = None,
+    expected_statuses: tuple[int, ...] = (200,),
+):
     """
     Выполняет запрос к API с улучшенной обработкой ошибок.
     
@@ -78,6 +89,8 @@ async def api_request(method: str, endpoint: str, data: dict = None, params: dic
         data: Данные для отправки
         params: Query параметры
         api_key: Ключ для конкретного бота/бизнеса
+        headers: Дополнительные заголовки запроса
+        expected_statuses: Успешные HTTP статусы для конкретного endpoint
         
     Returns:
         JSON ответ от API
@@ -88,29 +101,28 @@ async def api_request(method: str, endpoint: str, data: dict = None, params: dic
     """
     api_key = api_key or current_api_key.get()
     # Не добавляем заголовок, если api_key отсутствует; приводим к str, чтобы aiohttp не падал
-    if api_key is None:
-        headers = {}
-    else:
-        headers = {"X-API-Key": str(api_key)}
+    request_headers = dict(headers or {})
+    if api_key is not None:
+        request_headers["X-API-Key"] = str(api_key)
     url = f"{API_URL}{endpoint}"
     
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
             try:
                 if method == "GET":
-                    async with session.get(url, headers=headers, params=(params or data)) as response:
-                        await _handle_api_response(response)
+                    async with session.get(url, headers=request_headers, params=(params or data)) as response:
+                        await _handle_api_response(response, expected_statuses)
                         return await response.json()
                         
                 elif method == "POST":
-                    async with session.post(url, headers=headers, json=data, params=params) as response:
-                        await _handle_api_response(response)
+                    async with session.post(url, headers=request_headers, json=data, params=params) as response:
+                        await _handle_api_response(response, expected_statuses)
                         return await response.json()
 
 
                 elif method == "DELETE":
-                    async with session.delete(url, headers=headers) as response:
-                        await _handle_api_response(response)
+                    async with session.delete(url, headers=request_headers) as response:
+                        await _handle_api_response(response, expected_statuses)
                         return await response.json()
                         
             except asyncio.TimeoutError:

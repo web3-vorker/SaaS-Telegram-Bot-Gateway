@@ -1,17 +1,21 @@
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-from fastapi.exceptions import RequestValidationError
 import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from api.errors.custom_exceptions import GatewayAPIError
 from api.routers.router import bot_router
-
 
 app = FastAPI(
     title="TG Bot Gateway API",
     version="1.0.0",
 )
 app.include_router(bot_router)
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 def _error_response(

@@ -13,6 +13,7 @@ def get_admin_main_keyboard():
         [InlineKeyboardButton(text="👥 Управление сотрудниками", callback_data="admin_manage_staffs")],
         [InlineKeyboardButton(text="🛠️ Управление услугами", callback_data="admin_manage_services")],
         [InlineKeyboardButton(text="📅 Управление графиком", callback_data="admin_manage_schedule")],
+        [InlineKeyboardButton(text="📊 Аналитика", callback_data="analytics:menu")],
         [InlineKeyboardButton(text="⭐ Подписка", callback_data="admin_subscription_info")]
     ])
 
