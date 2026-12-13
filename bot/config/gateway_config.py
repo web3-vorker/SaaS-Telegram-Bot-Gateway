@@ -14,6 +14,7 @@ class GatewayConfig:
     api_url: str
     database_url: str
     redis_dsn: str | None
+    analytics_redis_url: str | None
     use_redis_storage: bool
     webhook_host: str
     webhook_port: int
@@ -30,6 +31,7 @@ class GatewayConfig:
         database_url = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./gateway.db")
         use_redis_storage = os.getenv("USE_REDIS_STORAGE", "false").lower() in ("1", "true", "yes")
         redis_dsn = os.getenv("REDIS_DSN")
+        analytics_redis_url = os.getenv("ANALYTICS_REDIS_URL")
         webhook_host = os.getenv("WEBHOOK_HOST", "0.0.0.0")
         webhook_port = int(os.getenv("WEBHOOK_PORT", "8001"))
         runtime_host = os.getenv("RUNTIME_HOST", "127.0.0.1")
@@ -43,6 +45,7 @@ class GatewayConfig:
             api_url=api_url,
             database_url=database_url,
             redis_dsn=redis_dsn,
+            analytics_redis_url=analytics_redis_url,
             use_redis_storage=use_redis_storage,
             webhook_host=webhook_host,
             webhook_port=webhook_port,
