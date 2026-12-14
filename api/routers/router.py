@@ -13,13 +13,13 @@ from bot.services.bot_registry import BotRegistryService
 bot_router = APIRouter()
 
 async def api_key_validator(x_api_key: str = Header(...)):
-    onboarding_gateway_secret = gateway_config.onboarding_to_gateway_secret
+  billing_service_key = gateway_config.billing_service_key
 
-    if not onboarding_gateway_secret:
-        raise RuntimeError("ONBOARDING_TO_GATEWAY_SECRET is not set")
-    
-    if not secrets.compare_digest(x_api_key, onboarding_gateway_secret):
-        raise HTTPException(status_code=401, detail="Sorry, but you need a valid API key to use this resource")
+  if not billing_service_key:
+      raise RuntimeError("BILLING_SERVICE_KEY is not set")
+
+  if not secrets.compare_digest(x_api_key, billing_service_key):
+      raise HTTPException(status_code=401, detail="Sorry, but you need a valid API key to use this resource")
 
 
 @bot_router.post("/internals/bots/registry")
@@ -38,55 +38,56 @@ async def register_bot(
     timezone_offset_hours=data.timezone_offset_hours,
   )
 
-  runtime_url = os.getenv("GATEWAY_RUNTIME_URL", "http://127.0.0.1:8002").rstrip("/")
-  runtime_key = os.getenv("GATEWAY_INTERNAL_API_KEY")
-  runtime_started = False
-  runtime_error = None
-
-  for attempt in range(3):
-    try:
-      async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as client:
-        response = await client.post(
-          f"{runtime_url}/internal/runtime/bots/{record.bot_tg_id}/start",
-          headers={"X-Gateway-Internal-Key": runtime_key or ""},
-        )
-        response.raise_for_status()
-        runtime_started = True
-        runtime_error = None
-        break
-    except (httpx.RequestError, httpx.HTTPStatusError) as exc:
-      runtime_error = str(exc)
-      if attempt < 2:
-        await asyncio.sleep(2 ** attempt)
-
-  if not runtime_started:
-    await bot_service.mark_runtime_error(record.bot_tg_id, runtime_error or "Runtime start failed")
-
   return {
     "success": True,
     "message": "The bot has been successfully registered",
     "bot_tg_id": record.bot_tg_id,
-    "runtime_started": runtime_started,
-    "runtime_error": runtime_error,
+    "bot_username": record.bot_username,
+    "runtime_started": False,
+    "runtime_error": None,
   }
 
 
-@bot_router.delete("/internals/bots/deactivate")
-async def deactivate_bot(
+@bot_router.post("/internals/bots/activate")
+async def activate_bot(
   session: SessionDep,
-  bot_token: str = Body(..., embed=True),
-
+  bot_token: str | None = Body(default=None, embed=True),
+  bot_tg_id: int | None = Body(default=None, embed=True),
   _: None = Depends(api_key_validator)
 ) -> dict:
   bot_service = BotRegistryService(session)
 
-  return await bot_service.deactivate_bot(bot_token)
+  return await bot_service.activate_bot(bot_token, bot_tg_id)
+
+
+@bot_router.post("/internals/bots/deactivate")
+async def deactivate_bot(
+  session: SessionDep,
+  bot_token: str | None = Body(default=None, embed=True),
+  bot_tg_id: int | None = Body(default=None, embed=True),
+  _: None = Depends(api_key_validator)
+) -> dict:
+  bot_service = BotRegistryService(session)
+
+  return await bot_service.deactivate_bot(bot_token, bot_tg_id)
+
+
+@bot_router.delete("/internals/bots/")
+async def delete_bot(
+  session: SessionDep,
+  bot_token: str | None = Body(default=None, embed=True),
+  bot_tg_id: int | None = Body(default=None, embed=True),
+  _: None = Depends(api_key_validator)
+) -> dict:
+  bot_service = BotRegistryService(session)
+
+  return await bot_service.delete_bot(bot_token, bot_tg_id)
 
 
 @bot_router.get("/internals/bots")
 async def get_active_bots(
-    session: SessionDep,
-    _: None = Depends(api_key_validator)
+  session: SessionDep,
+  _: None = Depends(api_key_validator)
   ) -> list[BotRegistrySchema]:
   bot_service = BotRegistryService(session)
 

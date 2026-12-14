@@ -1,0 +1,32 @@
+<meta charset="utf-8">
+<style>
+body{margin:0;padding:14px;background:var(--tg-theme-bg-color);color:var(--tg-theme-text-color);font:1em system-ui,sans-serif}
+h2{margin:0 0 6px;font-size:1.2em}p{margin:6px 0;color:var(--tg-theme-hint-color)}
+button{width:100%;margin:5px 0;padding:10px;border:0;border-radius:10px;background:var(--tg-theme-secondary-bg-color);color:var(--tg-theme-text-color);font:inherit;text-align:left}
+button.main{background:var(--tg-theme-button-color);color:var(--tg-theme-button-text-color);text-align:center}
+button:disabled{opacity:.55}.row{display:flex;gap:6px}.row button{width:auto;flex:1}
+.card{padding:10px;margin:8px 0;border-radius:10px;background:var(--tg-theme-secondary-bg-color)}.card img{display:block;width:100%;max-height:180px;object-fit:cover;border-radius:8px;margin-bottom:8px}
+</style>
+<h2 id="title"></h2><p id="subtitle"></p><div id="body"></div><p id="status"></p>
+<script>
+const W=window.TelegramWidget,body=document.getElementById("body"),title=document.getElementById("title"),sub=document.getElementById("subtitle"),status=document.getElementById("status");
+let state={},busy=false;
+function read(){try{state=JSON.parse(W.chatData||"{}")}catch(_){state={view:"error",message:"Не удалось открыть запись"}}}
+function button(text,data,main=false){const b=document.createElement("button");b.textContent=text;if(main)b.className="main";b.disabled=busy;b.addEventListener("click",()=>request(data));body.appendChild(b)}
+function card(lines,image){const e=document.createElement("div");e.className="card";if(image){const img=document.createElement("img");img.src=image;img.alt="";e.appendChild(img)}for(const line of lines){const p=document.createElement("div");p.textContent=line;e.appendChild(p)}body.appendChild(e)}
+function pager(){if((state.pages||1)<2)return;const r=document.createElement("div");r.className="row";body.appendChild(r);for(const [label,page] of [["‹",state.page-1],[`${state.page+1}/${state.pages}`,null],["›",state.page+1]]){const b=document.createElement("button");b.textContent=label;b.disabled=busy||page===null||page<0||page>=state.pages;if(page!==null)b.addEventListener("click",()=>request(`p${page}`));r.appendChild(b)}}
+function back(action,label="‹ Назад"){button(label,action)}
+function render(){read();body.replaceChildren();status.textContent=busy?"Загружаем…":(state.message||"");title.textContent=state.heading||"Запись на услугу";sub.textContent=state.subtitle||"";
+if(state.view==="services"){for(const x of state.items||[])button(`${x.name} · ${x.price} · ${x.duration}`,`s${x.id}`);pager()}
+else if(state.view==="service"){const s=state.service||{};card([s.name||"",s.price||"",s.duration||"",s.description||""],s.image);for(const x of state.items||[])button(`${x.name}${x.role?" · "+x.role:""}`,`m${x.id}`);pager();if(state.staff_count)button("Выбрать услугу","u",true);else card(["Пока нет мастеров, доступных для этой услуги"]);back("v")}
+else if(state.view==="staffs"){for(const x of state.items||[])button(`${x.name}${x.role?" · "+x.role:""}`,`m${x.id}`);pager();back("q")}
+else if(state.view==="staff"){const x=state.staff||{};card([x.name||"",x.role||"",x.bio||""],x.image);button("Выбрать мастера","c",true);back(state.back)}
+else if(state.view==="days"){for(const d of state.items||[])button(d.label,`d${d.date}`);pager();back(state.back)}
+else if(state.view==="slots"){for(let n=0;n<(state.items||[]).length;n++)button(state.items[n],`t${n}`,true);pager();back(state.back)}
+else if(state.view==="contact"){card([state.service_name||"",state.staff_name||"",state.slot_label||"","Введите имя и телефон в сообщениях бота."])}
+else if(state.view==="done"){card([state.service_name||"",state.staff_name||"",state.slot_label||"Запись подтверждена"]);sub.textContent="Запись успешно создана"}
+else{card([state.message||"Не удалось выполнить действие"]);if(state.back)back(state.back)}
+}
+function request(data){if(busy||!W)return;const pending=W.request(data);busy=true;status.textContent="Загружаем…";pending.then(({result})=>{busy=false;render();if(result){try{const r=JSON.parse(result);if(r.error)status.textContent=r.error}catch(_){}}}).catch(e=>{busy=false;render();status.textContent=e&&e.message?e.message:"Не удалось связаться с ботом"})}
+if(W){W.onEvent("chatDataChanged",render);render()}else{title.textContent="Откройте виджет в Telegram"}
+</script>

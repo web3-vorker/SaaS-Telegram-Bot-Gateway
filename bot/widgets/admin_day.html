@@ -1,0 +1,35 @@
+<meta charset="utf-8">
+<style>
+body{margin:0;padding:12px;background:var(--tg-theme-bg-color);color:var(--tg-theme-text-color);font:14px system-ui}
+h2{margin:0 0 4px}p{margin:5px 0;color:var(--tg-theme-hint-color)}
+button{border:0;border-radius:8px;padding:8px;background:var(--tg-theme-secondary-bg-color);color:var(--tg-theme-text-color);font:inherit}
+.nav,.row{display:flex;gap:6px;align-items:center}.nav{justify-content:space-between;margin:9px 0}
+.row{margin:10px 0}.name{width:72px;flex-shrink:0;font-weight:600}
+.track{height:42px;position:relative;flex:1;background:var(--tg-theme-secondary-bg-color);border-radius:7px;overflow:hidden}
+.open{position:absolute;top:0;bottom:0;background:color-mix(in srgb,var(--tg-theme-button-color) 12%,transparent)}
+.apt{position:absolute;top:3px;height:36px;overflow:hidden;border-radius:5px;padding:2px 4px;box-sizing:border-box;background:var(--tg-theme-button-color);color:var(--tg-theme-button-text-color);font-size:11px}
+.apt.conflict{outline:2px solid #e5484d}.apt.client{box-shadow:inset 0 0 0 2px #f0ad4e}.apt.cancelled{opacity:.45}
+.ticks{display:flex;justify-content:space-between;margin-left:78px;font-size:11px}
+.pager{display:flex;justify-content:center;gap:10px;align-items:center}
+</style>
+<h2 id="title">Обзор дня</h2><p id="subtitle"></p><div id="body"></div><div class="nav"><button data-action="d-1">‹ День</button><button data-action="d1">День ›</button></div><div class="pager"><button id="prev">‹</button><span id="page"></span><button id="next">›</button></div><p id="status"></p>
+<script>
+const W=window.TelegramWidget,B=document.getElementById("body"),S=document.getElementById("subtitle"),T=document.getElementById("title"),P=document.getElementById("page"),M=document.getElementById("status");
+let data={},busy=false;
+function el(tag,parent,text){const n=document.createElement(tag);if(text)n.textContent=text;parent.appendChild(n);return n}
+function mins(s){const a=s.split(":").map(Number);return a[0]*60+a[1]}
+function request(action){if(busy)return;busy=true;M.textContent="Загружаем…";W.request(action).then(()=>{busy=false;render()}).catch(()=>{busy=false;render();M.textContent="Не удалось обновить обзор"})}
+function render(){try{data=JSON.parse(W.chatData||"{}")}catch(_){data={message:"Некорректные данные расписания"}}
+T.textContent=data.heading||"Обзор дня";S.textContent=data.date||"";B.replaceChildren();M.textContent=data.message||"";
+const a=mins((data.period||["00:00","00:00"])[0]),z=mins((data.period||["00:00","00:00"])[1]),span=Math.max(1,z-a);
+if(!data.message){for(const r of data.staff||[]){const row=el("div",B);row.className="row";el("div",row,r.name).className="name";const track=el("div",row);track.className="track";
+for(const w of data.work||[]){const n=el("i",track);n.className="open";n.style.left=((mins(w[0])-a)/span*100)+"%";n.style.width=((mins(w[1])-mins(w[0]))/span*100)+"%"}
+for(const x of r.appointments||[]){const n=el("div",track);n.className="apt"+(x.overlap?" conflict":"")+(x.client_overlap?" client":"")+(x.status==="cancelled"?" cancelled":"");n.style.left=((mins(x.start)-a)/span*100)+"%";n.style.width=Math.max(4,(mins(x.end)-mins(x.start))/span*100)+"%";n.textContent=x.start+" "+(x.client||x.service||"Запись");n.title=[x.client,x.service,x.start+"–"+x.end,x.overlap?"Пересечение мастера":"",x.client_overlap?"Пересечение клиента":""].filter(Boolean).join(" · ")}
+}
+const ticks=el("div",B);ticks.className="ticks";el("span",ticks,(data.period||[])[0]||"");el("span",ticks,(data.period||[])[1]||"")}
+document.getElementById("prev").disabled=busy||!data.page;document.getElementById("next").disabled=busy||data.page+1>=data.pages;P.textContent=(data.page+1)+" / "+data.pages;
+}
+document.querySelectorAll("[data-action]").forEach(b=>b.onclick=()=>request(b.dataset.action));
+document.getElementById("prev").onclick=()=>request("p"+(data.page-1));document.getElementById("next").onclick=()=>request("p"+(data.page+1));
+if(W){W.onEvent("chatDataChanged",render);render()}else{M.textContent="Откройте виджет в Telegram"}
+</script>

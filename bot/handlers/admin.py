@@ -1,97 +1,295 @@
 # Админ хендлеры - управление записями и админ-панель
+#
+# Здесь только логика (API, состояния FSM). Вся визуальная часть — в bot.ui.
 
-from datetime import datetime, timedelta
+import asyncio
 import hashlib
-import html
+from datetime import date, datetime, timedelta
+
 from aiogram import F
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 
-from bot.init_bot import dp
-from bot.states import BookingStates, AdminStates
-from bot.states.admin_booking import AdminBookingStates
-from bot.utils import api_request, get_client_profile, utc_to_local
-from bot.utils.api import SubscriptionInactiveError
-from bot.utils.context import current_api_key
-from bot.keyboards.admin import get_admin_main_keyboard, get_admin_back_keyboard, get_renew_subscription
 from bot.config.config import bot_config
+from bot.handlers.admin_widgets import start_admin_day_widget
+from bot.init_bot import dp
+from bot.states import AdminStates
+from bot.states.admin_booking import AdminBookingStates
+from bot.ui import admin as ui
+from bot.ui.core import (
+    Appt,
+    Screen,
+    api_error_screen,
+    failure_screen,
+    flow_reply,
+    keyboard,
+    local_now,
+    nav,
+    notice,
+    parse_appt,
+    send,
+    show,
+)
+from bot.utils import api_request, get_client_profile, utc_to_local
+from bot.utils.api import APIRequestError, SubscriptionInactiveError, api_download_file
+from bot.utils.context import current_api_key, current_owner_tg_id
+from bot.utils.logger import logger
+
+# ───────────────────────── Хелперы ────────────────────────
+
+def _today() -> date:
+    return local_now().date()
 
 
-# Человеческая обёртка для технических ошибок API
-def friendly_error_text(prefix: str = "Не получилось выполнить действие") -> str:
+def _back() -> InlineKeyboardMarkup:
+    return keyboard(nav(back="admin_back"))
+
+
+def _to_records() -> InlineKeyboardMarkup:
+    return keyboard(nav(back="admin_all_appointments", back_label="‹ К записям"))
+
+
+def _parse_all(raw: list[dict]) -> list[Appt]:
+    return [parse_appt(a, utc_to_local) for a in raw]
+
+
+def _booking_ctx(data: dict) -> dict:
+    """Что уже выбрано при создании записи админом — для карточки-резюме."""
+    return {
+        "service": data.get("service_name"),
+        "price": data.get("service_price"),
+        "duration": data.get("duration_minutes"),
+        "staff": data.get("staff_name"),
+    }
+
+
+def _booking_slot_ctx(data: dict) -> dict:
+    start = utc_to_local(datetime.fromisoformat(data["start_time"]))
+    end = utc_to_local(datetime.fromisoformat(data["end_time"]))
+    return {
+        "day": start.date(),
+        "slot": f"{start.strftime('%H:%M')}–{end.strftime('%H:%M')}",
+        "today": _today(),
+    }
+
+
+def _counts(appts: list[Appt], unmarked_n: int, today: date) -> dict:
+    tomorrow = today + timedelta(days=1)
+    week_end = today + timedelta(days=7)
+    return {
+        "today": sum(1 for a in appts if a.start.date() == today),
+        "tomorrow": sum(1 for a in appts if a.start.date() == tomorrow),
+        "week": sum(1 for a in appts if today <= a.start.date() <= week_end),
+        "all": len(appts),
+        "unmarked": unmarked_n,
+    }
+
+
+def _dashboard_stats(all_raw: list[dict], unmarked_raw: list[dict]) -> dict:
+    today = _today()
+    appts = _parse_all(all_raw)
+    counts = _counts(appts, len(unmarked_raw), today)
+    now = local_now()
+    upcoming = [a for a in appts if a.status == "scheduled" and a.start >= now]
+    return {
+        "today": counts["today"],
+        "tomorrow": counts["tomorrow"],
+        "unmarked": counts["unmarked"],
+        "next": min(upcoming, key=lambda a: a.start) if upcoming else None,
+    }
+
+
+async def _business_client_telegram_ids() -> list[int]:
+    """Fetch only this API key's customer Telegram IDs, using bounded pages."""
+    page_size = 500
+    offset = 0
+    expected_total: int | None = None
+    telegram_ids: list[int] = []
+    seen: set[int] = set()
+
+    while expected_total is None or offset < expected_total:
+        page = await api_request(
+            "GET",
+            "/admin/business/clients/telegram-ids/",
+            params={"limit": page_size, "offset": offset},
+        )
+        if not isinstance(page, dict):
+            raise APIRequestError("API_ERROR", "Client Telegram ID response is invalid")
+
+        page_total = page.get("total")
+        page_ids = page.get("telegram_ids")
+        if (
+            type(page_total) is not int
+            or page_total < 0
+            or not isinstance(page_ids, list)
+            or len(page_ids) > page_size
+        ):
+            raise APIRequestError("API_ERROR", "Client Telegram ID page is invalid")
+        if expected_total is None:
+            expected_total = page_total
+        elif page_total != expected_total:
+            raise APIRequestError("API_ERROR", "Client list changed during pagination")
+
+        if not page_ids:
+            if offset < expected_total:
+                raise APIRequestError("API_ERROR", "Client Telegram ID pagination ended early")
+            break
+        if any(type(user_id) is not int or user_id <= 0 for user_id in page_ids):
+            raise APIRequestError("API_ERROR", "Client Telegram ID page contains invalid IDs")
+
+        for user_id in page_ids:
+            if user_id not in seen:
+                telegram_ids.append(user_id)
+                seen.add(user_id)
+        offset += len(page_ids)
+        if offset > expected_total:
+            raise APIRequestError("API_ERROR", "Client Telegram ID pagination exceeded total")
+
+    if expected_total is None or len(telegram_ids) != expected_total:
+        raise APIRequestError("API_ERROR", "Client Telegram ID count does not match total")
+    return telegram_ids
+
+
+async def _business_client_telegram_total() -> int:
+    page = await api_request(
+        "GET",
+        "/admin/business/clients/telegram-ids/",
+        params={"limit": 1, "offset": 0},
+    )
+    if not isinstance(page, dict):
+        raise APIRequestError("API_ERROR", "Client Telegram ID response is invalid")
+    total = page.get("total")
+    telegram_ids = page.get("telegram_ids")
+    if (
+        type(total) is not int
+        or total < 0
+        or not isinstance(telegram_ids, list)
+        or len(telegram_ids) != min(1, total)
+        or any(type(user_id) is not int or user_id <= 0 for user_id in telegram_ids)
+    ):
+        raise APIRequestError("API_ERROR", "Client Telegram ID count is invalid")
+    return total
+
+
+def _is_business_owner(user, chat=None) -> bool:
+    owner_tg_id = current_owner_tg_id.get()
     return (
-        f"❌ <b>{prefix}</b>\n\n"
-        "Похоже, что-то пошло не так. Попробуйте ещё раз через минуту."
+        owner_tg_id is not None
+        and owner_tg_id == user.id
+        and (
+            chat is None
+            or (chat.type == "private" and chat.id == owner_tg_id)
+        )
     )
 
 
-def back_keyboard(callback_data: str = "admin_back", text: str = "🔙 Назад") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=text, callback_data=callback_data)]])
+def _analytics_period_days(data: dict) -> int:
+    days = data.get("analytics_period_days", 30)
+    return days if type(days) is int and days in (7, 30, 90) else 30
 
 
-STATUS_LABELS = {
-    "scheduled": ("⏳", "Запланировано"),
-    "completed": ("✅", "Выполнено"),
-    "no_show": ("❌", "Клиент не пришёл"),
-    "cancelled": ("🚫", "Отменено"),
-}
+def _analytics_period_params(days: int) -> dict[str, str]:
+    end = _today()
+    start = end - timedelta(days=days - 1)
+    return {"from_date": start.isoformat(), "to_date": end.isoformat()}
 
 
-def status_label(status: str) -> tuple[str, str]:
-    return STATUS_LABELS.get(status, ("⚠️", status))
+async def _analytics_owner_allowed(callback: CallbackQuery) -> bool:
+    chat = callback.message.chat if callback.message else None
+    if not _is_business_owner(callback.from_user, chat):
+        await callback.answer("Раздел доступен только владельцу бизнеса.", show_alert=True)
+        return False
+    await callback.answer()
+    return True
+
+
+def _validate_analytics_page(data, limit: int, offset: int) -> dict:
+    if (
+        not isinstance(data, dict)
+        or type(data.get("total")) is not int
+        or data["total"] < 0
+        or data.get("limit") != limit
+        or data.get("offset") != offset
+        or not isinstance(data.get("items"), list)
+        or len(data["items"]) > limit
+    ):
+        raise APIRequestError("API_ERROR", "Analytics page response is invalid")
+    return data
+
+
+async def _show_analytics_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    await show(callback.message, ui.analytics_menu(_analytics_period_days(data)))
+
+
+async def _send_broadcast(bot, telegram_ids: list[int], text: str) -> tuple[int, int]:
+    sent = 0
+    failed = 0
+    for user_id in telegram_ids:
+        try:
+            await bot.send_message(chat_id=user_id, text=text, parse_mode=None)
+            sent += 1
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+            try:
+                await bot.send_message(chat_id=user_id, text=text, parse_mode=None)
+                sent += 1
+            except TelegramAPIError:
+                failed += 1
+        except TelegramAPIError:
+            failed += 1
+        await asyncio.sleep(0.05)
+    return sent, failed
 
 
 async def send_admin_panel(message: Message, edit: bool = False):
-    """Отправить админ-панель"""
+    """Отправить админ-панель (со сводкой дня)"""
     try:
-        # Проверяем статус подписки через любой админский endpoint
-        await api_request("GET", "/admin/services/", api_key=current_api_key.get())
-
-        keyboard = get_admin_main_keyboard()
-
-        text = (
-            "👑 <b>Панель управления</b>\n\n"
-            "Отсюда можно вести бизнес целиком:\n"
-            "• смотреть и создавать записи\n"
-            "• управлять сотрудниками и услугами\n"
-            "• настраивать график работы\n\n"
-            "О новых и отменённых записях бот пришлёт уведомление сам."
+        key = current_api_key.get()
+        # Сводка дня и заодно проверка подписки (админские endpoint'ы закрыты при неактивной подписке)
+        results = await asyncio.gather(
+            api_request("GET", "/admin/appointments/", api_key=key),
+            api_request("GET", "/admin/appointments/unmarked/", api_key=key),
+            return_exceptions=True,
         )
+        for r in results:
+            if isinstance(r, SubscriptionInactiveError):
+                raise r
 
-        if edit:
-            await message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+        stats = None
+        if any(isinstance(r, Exception) for r in results):
+            # Сводку получить не удалось — проверяем доступ как раньше и показываем панель без неё
+            await api_request("GET", "/admin/services/", api_key=key)
         else:
-            await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+            stats = _dashboard_stats(results[0], results[1])
+
+        screen = ui.panel(stats, _today())
 
     except SubscriptionInactiveError as e:
         # Показываем баннер о неактивной подписке
-        admin_username = bot_config.admin_username if hasattr(bot_config, 'admin_username') else "admin"
-        business_id = e.business_id if hasattr(e, 'business_id') and e.business_id else "N/A"
+        business_id = getattr(e, "business_id", None) or "N/A"
+        screen = ui.subscription_expired(business_id, getattr(bot_config, "admin_username", None))
 
-        text = (
-            "⚠️ <b>Подписка закончилась</b>\n\n"
-            "Чтобы бот снова заработал, продлите подписку — "
-            "это займёт пару минут.\n\n"
-            f"<b>ID вашего бизнеса:</b> <code>{business_id}</code>\n"
-            "<i>Отправьте этот ID администратору, чтобы продлить подписку</i>"
-        )
-
-        keyboard = get_renew_subscription()
-
-        if edit:
-            await message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
-        else:
-            await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+    if edit:
+        await show(message, screen)
+    else:
+        await send(message, screen)
 
 
 @dp.message(Command("admin"))
-async def cmd_admin(message: Message):
+async def cmd_admin(message: Message, state: FSMContext):
     """Обработчик команды /admin для владельца бизнеса"""
+    await state.clear()
     try:
-        client_data = await get_client_profile(message.from_user.id, message.from_user.first_name)
+        client_data = await get_client_profile(
+            message.from_user.id,
+            message.from_user.first_name,
+            message.from_user.username,
+        )
         if not client_data.get("is_owner"):
-            await message.answer("❌ Эта команда доступна только владельцу бизнеса.")
+            await send(message, Screen(notice("info", "Эта команда доступна только владельцу бизнеса")))
             return
 
         await send_admin_panel(message)
@@ -100,33 +298,172 @@ async def cmd_admin(message: Message):
         await send_admin_panel(message)
 
 
+@dp.callback_query(F.data == "admin_back")
+async def admin_back(callback: CallbackQuery, state: FSMContext):
+    """Вернуться в админ-панель"""
+    await state.clear()
+    await callback.answer()
+    await send_admin_panel(callback.message, edit=True)
+
+
+@dp.callback_query(F.data == "admin_broadcast_start")
+async def admin_broadcast_start(callback: CallbackQuery, state: FSMContext):
+    try:
+        if not _is_business_owner(callback.from_user, callback.message.chat):
+            await callback.answer("Рассылка доступна только владельцу бизнеса.", show_alert=True)
+            return
+        await callback.answer()
+        recipient_count = await _business_client_telegram_total()
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(
+            callback.message,
+            api_error_screen(exc, "Не получилось загрузить список клиентов", _back()),
+        )
+        return
+
+    if not recipient_count:
+        await show(callback.message, ui.broadcast_no_recipients())
+        return
+
+    await state.clear()
+    await state.update_data(
+        ui_msg_id=callback.message.message_id,
+        broadcast_owner_tg_id=callback.from_user.id,
+        broadcast_recipient_count=recipient_count,
+    )
+    await show(callback.message, ui.broadcast_compose(recipient_count))
+    await state.set_state(AdminStates.broadcast_message)
+
+
+@dp.message(AdminStates.broadcast_message)
+async def admin_broadcast_message(message: Message, state: FSMContext):
+    data = await state.get_data()
+    text = (message.text or "").strip()
+    if not text:
+        await flow_reply(
+            message,
+            state,
+            ui.broadcast_compose(
+                data.get("broadcast_recipient_count", 0),
+                "Отправьте текстовое сообщение.",
+            ),
+        )
+        return
+    if len(text) > 4096:
+        await flow_reply(
+            message,
+            state,
+            ui.broadcast_compose(
+                data.get("broadcast_recipient_count", 0),
+                "Текст не должен превышать 4096 символов.",
+            ),
+        )
+        return
+
+    try:
+        recipient_count = await _business_client_telegram_total()
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await flow_reply(
+            message,
+            state,
+            api_error_screen(exc, "Не получилось загрузить список клиентов", _back()),
+        )
+        await state.clear()
+        return
+    if not recipient_count:
+        await flow_reply(message, state, ui.broadcast_no_recipients())
+        await state.clear()
+        return
+
+    await state.update_data(
+        broadcast_message=text,
+        broadcast_recipient_count=recipient_count,
+    )
+    await flow_reply(message, state, ui.broadcast_confirm(text, recipient_count))
+    await state.set_state(AdminStates.broadcast_confirm)
+
+
+@dp.callback_query(F.data == "broadcast_cancel")
+async def admin_broadcast_cancel(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer("Рассылка отменена")
+    await show(callback.message, ui.broadcast_cancelled())
+
+
+@dp.callback_query(F.data == "broadcast_confirm")
+async def admin_broadcast_confirm(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != AdminStates.broadcast_confirm.state:
+        await callback.answer("Предпросмотр рассылки устарел.", show_alert=True)
+        return
+    data = await state.get_data()
+    if data.get("broadcast_owner_tg_id") != callback.from_user.id:
+        await state.clear()
+        await callback.answer("Рассылка доступна только её владельцу.", show_alert=True)
+        return
+    await callback.answer()
+    text = data.get("broadcast_message")
+    if not isinstance(text, str) or not text or len(text) > 4096:
+        await state.clear()
+        await show(callback.message, ui.broadcast_cancelled())
+        return
+
+    try:
+        if not _is_business_owner(callback.from_user, callback.message.chat):
+            await state.clear()
+            await show(callback.message, ui.broadcast_cancelled())
+            return
+        telegram_ids = await _business_client_telegram_ids()
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await state.clear()
+        await show(
+            callback.message,
+            api_error_screen(exc, "Не получилось загрузить список клиентов", _back()),
+        )
+        return
+
+    if not telegram_ids:
+        await state.clear()
+        await show(callback.message, ui.broadcast_no_recipients())
+        return
+    if len(telegram_ids) != data.get("broadcast_recipient_count"):
+        await state.update_data(broadcast_recipient_count=len(telegram_ids))
+        await show(
+            callback.message,
+            ui.broadcast_confirm(text, len(telegram_ids), recipients_changed=True),
+        )
+        return
+
+    await state.clear()
+    await show(callback.message, ui.broadcast_sending(len(telegram_ids)))
+    sent, failed = await _send_broadcast(callback.bot, telegram_ids, text)
+    logger.info(
+        "business_broadcast_completed",
+        bot_id=callback.bot.id,
+        recipients=len(telegram_ids),
+        sent=sent,
+        failed=failed,
+    )
+    await show(callback.message, ui.broadcast_finished(sent, failed))
+
+
 @dp.callback_query(F.data == "admin_subscription_info")
 async def admin_subscription_info(callback: CallbackQuery):
     """Показать информацию о подписке"""
     await callback.answer()
 
     try:
-        subscription_info = await api_request("GET", "/admin/subscription_info/", api_key=current_api_key.get())
-
-        subscription_plan = subscription_info.get("subscription_plan", "N/A")
-        subscription_expires_text = subscription_info.get("subscription_expires_at")
-        days_left = subscription_info.get("subscription_days_left")
-        days_left_text = f"{days_left} дн." if days_left is not None else "∞"
-
-        if subscription_plan is None:
-            subscription_plan = "Бессрочный"
-
-        text = (
-            f"⭐ <b>Подписка</b>\n\n"
-            f"План          {subscription_plan}\n"
-            f"Истекает      {subscription_expires_text}\n"
-            f"Осталось дней {days_left_text}\n"
-        )
-
-        await callback.message.edit_text(text, reply_markup=get_admin_back_keyboard(), parse_mode="HTML")
+        info = await api_request("GET", "/admin/subscription_info/", api_key=current_api_key.get())
+        await show(callback.message, ui.subscription_info(
+            info.get("subscription_plan"),
+            info.get("subscription_expires_at"),
+            info.get("subscription_days_left"),
+            getattr(bot_config, "admin_username", None),
+        ))
     except SubscriptionInactiveError:
         await send_admin_panel(callback.message, edit=True)
 
+
+# ───────────────────────── Записи ─────────────────────────
 
 @dp.callback_query(F.data == "admin_all_appointments")
 async def admin_all_appointments(callback: CallbackQuery):
@@ -135,61 +472,303 @@ async def admin_all_appointments(callback: CallbackQuery):
 
     try:
         # Получаем количество записей по периодам
-        all_appointments = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
-        unmarked_appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
+        all_raw = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
+        unmarked_raw = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
 
-        now = datetime.now()
-        today = now.date()
-        tomorrow = today + timedelta(days=1)
-        week_end = today + timedelta(days=7)
-
-        today_count = 0
-        tomorrow_count = 0
-        week_count = 0
-        unmarked_count = len(unmarked_appointments)
-
-        for apt in all_appointments:
-            apt_start = datetime.fromisoformat(apt["start_time"])
-            apt_date = apt_start.date()
-
-            if apt_date == today:
-                today_count += 1
-            if apt_date == tomorrow:
-                tomorrow_count += 1
-            if today <= apt_date <= week_end:
-                week_count += 1
-
-        text = "📋 <b>Записи</b>\n\nВыберите, что хотите посмотреть:"
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text=f"📅 Сегодня · {today_count}", callback_data="apt_filter:today"),
-                InlineKeyboardButton(text=f"📆 Завтра · {tomorrow_count}", callback_data="apt_filter:tomorrow")
-            ],
-            [
-                InlineKeyboardButton(text=f"📊 Неделя · {week_count}", callback_data="apt_filter:week"),
-                InlineKeyboardButton(text=f"📋 Все · {len(all_appointments)}", callback_data="apt_filter:all")
-            ],
-            [
-                InlineKeyboardButton(text=f"⏰ Без отметки · {unmarked_count}", callback_data="apt_filter:unmarked")
-            ],
-            [
-                InlineKeyboardButton(text="📜 История записей", callback_data="admin_appointment_history")
-            ],
-            [
-                InlineKeyboardButton(text="🔙 Назад", callback_data="admin_back")
-            ]
-        ])
-
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+        counts = _counts(_parse_all(all_raw), len(unmarked_raw), _today())
+        await show(callback.message, ui.appointments_menu(counts))
 
     except SubscriptionInactiveError:
         await send_admin_panel(callback.message, edit=True)
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard())
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить записи", _back()))
+
+
+@dp.callback_query(F.data == "admin_analytics")
+async def admin_analytics(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    await state.update_data(analytics_period_days=_analytics_period_days(await state.get_data()))
+    await _show_analytics_menu(callback, state)
+
+
+@dp.callback_query(F.data.startswith("analytics_period:"))
+async def admin_analytics_set_period(callback: CallbackQuery, state: FSMContext):
+    if not _is_business_owner(
+        callback.from_user,
+        callback.message.chat if callback.message else None,
+    ):
+        await callback.answer("Раздел доступен только владельцу бизнеса.", show_alert=True)
+        return
+    try:
+        days = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Период не распознан.", show_alert=True)
+        return
+    if days not in (7, 30, 90):
+        await callback.answer("Недоступный период.", show_alert=True)
+        return
+
+    await callback.answer()
+    await state.update_data(analytics_period_days=days)
+    await _show_analytics_menu(callback, state)
+
+
+async def _render_analytics_appointments(
+    callback: CallbackQuery,
+    state: FSMContext,
+    page: int,
+) -> None:
+    period_days = _analytics_period_days(await state.get_data())
+    limit = 10
+    offset = page * limit
+    try:
+        data = await api_request(
+            "GET",
+            "/admin/analytics/appointments/",
+            params={
+                **_analytics_period_params(period_days),
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+        data = _validate_analytics_page(data, limit, offset)
+        if (
+            not isinstance(data.get("period"), dict)
+            or not isinstance(data.get("status_counts"), dict)
+            or not isinstance(data.get("popular_times"), list)
+        ):
+            raise APIRequestError("API_ERROR", "Analytics response is invalid")
+        await show(
+            callback.message,
+            ui.analytics_appointments(
+                data,
+                _parse_all(data["items"]),
+                period_days=period_days,
+                page=page,
+            ),
+        )
+    except Exception as exc:
+        await show(
+            callback.message,
+            api_error_screen(
+                exc,
+                "Не получилось загрузить аналитику записей",
+                ui.analytics_menu(period_days).markup,
+            ),
+        )
+
+
+@dp.callback_query(F.data == "analytics_appointments")
+async def admin_analytics_appointments(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    await _render_analytics_appointments(callback, state, page=0)
+
+
+@dp.callback_query(F.data.regexp(r"^analytics_appointments_page:\d+$"))
+async def admin_analytics_appointments_page(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    page = int(callback.data.rsplit(":", 1)[1])
+    await _render_analytics_appointments(callback, state, page)
+
+
+async def _render_analytics_overview(
+    callback: CallbackQuery,
+    state: FSMContext,
+    endpoint: str,
+    heading: str,
+    renderer,
+) -> None:
+    period_days = _analytics_period_days(await state.get_data())
+    try:
+        data = await api_request(
+            "GET",
+            endpoint,
+            params=_analytics_period_params(period_days),
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("period"), dict):
+            raise APIRequestError("API_ERROR", "Analytics response is invalid")
+        await show(callback.message, renderer(data, period_days=period_days))
+    except Exception as exc:
+        await show(
+            callback.message,
+            api_error_screen(
+                exc,
+                f"Не получилось загрузить раздел «{heading}»",
+                ui.analytics_menu(period_days).markup,
+            ),
+        )
+
+
+@dp.callback_query(F.data == "analytics_staff_load")
+async def admin_analytics_staff_load(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    await _render_analytics_overview(
+        callback,
+        state,
+        "/admin/analytics/staff-load/",
+        "Загрузка мастеров",
+        ui.analytics_staff_load,
+    )
+
+
+@dp.callback_query(F.data == "analytics_revenue")
+async def admin_analytics_revenue(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    await _render_analytics_overview(
+        callback,
+        state,
+        "/admin/analytics/revenue/",
+        "Выручка",
+        ui.analytics_revenue,
+    )
+
+
+@dp.callback_query(F.data == "analytics_services")
+async def admin_analytics_services(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    await _render_analytics_overview(
+        callback,
+        state,
+        "/admin/analytics/services/",
+        "Популярность услуг",
+        ui.analytics_services,
+    )
+
+
+async def _render_analytics_clients(
+    callback: CallbackQuery,
+    state: FSMContext,
+    page: int,
+) -> None:
+    period_days = _analytics_period_days(await state.get_data())
+    limit = 10
+    offset = page * limit
+    try:
+        data = await api_request(
+            "GET",
+            "/admin/analytics/clients/",
+            params={
+                **_analytics_period_params(period_days),
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+        data = _validate_analytics_page(data, limit, offset)
+        if (
+            not isinstance(data.get("period"), dict)
+            or type(data.get("total_clients")) is not int
+            or type(data.get("new_clients")) is not int
+            or type(data.get("active_clients")) is not int
+            or type(data.get("returning_clients")) is not int
+            or not isinstance(data.get("repeat_rate_percent"), (int, float))
+        ):
+            raise APIRequestError("API_ERROR", "Analytics response is invalid")
+        for item in data["items"]:
+            for field in ("created_at", "last_visit"):
+                value = item.get(field)
+                if value:
+                    item[field] = utc_to_local(datetime.fromisoformat(value)).isoformat()
+        await show(
+            callback.message,
+            ui.analytics_clients(data, period_days=period_days, page=page),
+        )
+    except Exception as exc:
+        await show(
+            callback.message,
+            api_error_screen(
+                exc,
+                "Не получилось загрузить аналитику клиентов",
+                ui.analytics_menu(period_days).markup,
+            ),
+        )
+
+
+@dp.callback_query(F.data == "analytics_clients")
+async def admin_analytics_clients(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    await _render_analytics_clients(callback, state, page=0)
+
+
+@dp.callback_query(F.data.regexp(r"^analytics_clients_page:\d+$"))
+async def admin_analytics_clients_page(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    page = int(callback.data.rsplit(":", 1)[1])
+    await _render_analytics_clients(callback, state, page)
+
+
+@dp.callback_query(F.data == "analytics_export")
+async def admin_analytics_export(callback: CallbackQuery, state: FSMContext):
+    if not await _analytics_owner_allowed(callback):
+        return
+    period_days = _analytics_period_days(await state.get_data())
+    dates = _analytics_period_params(period_days)
+    try:
+        content = await api_download_file(
+            "/admin/analytics/export/",
+            params=dates,
+        )
+        filename = f"appointments_{dates['from_date']}_{dates['to_date']}.csv"
+        await callback.message.answer_document(
+            BufferedInputFile(content, filename=filename),
+            caption="Экспорт записей готов.",
+        )
+        await show(callback.message, ui.analytics_menu(period_days))
+    except APIRequestError as exc:
+        if exc.code == "EXPORT_TOO_LARGE":
+            screen = failure_screen(
+                "Файл слишком большой для отправки в Telegram. Выберите более короткий период.",
+                ui.analytics_menu(period_days).markup,
+            )
         else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить записи"), reply_markup=back_keyboard(), parse_mode="HTML")
+            screen = api_error_screen(
+                exc,
+                "Не получилось экспортировать записи",
+                ui.analytics_menu(period_days).markup,
+            )
+        await show(callback.message, screen)
+    except Exception as exc:
+        await show(
+            callback.message,
+            api_error_screen(
+                exc,
+                "Не получилось экспортировать записи",
+                ui.analytics_menu(period_days).markup,
+            ),
+        )
+
+
+@dp.callback_query(F.data == "admin_day_grid")
+async def admin_day_grid(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        await start_admin_day_widget(callback.message, state, _today())
+    except (APIRequestError, SubscriptionInactiveError, OSError, ValueError) as exc:
+        await show(
+            callback.message,
+            api_error_screen(exc, "Не получилось загрузить обзор дня", _to_records()),
+        )
+    except TelegramAPIError as exc:
+        logger.error(
+            "admin_day_widget_send_failed: %s",
+            exc,
+            user_id=callback.from_user.id,
+            error=str(exc),
+        )
+        await show(
+            callback.message,
+            failure_screen(
+                "Telegram не смог открыть виджет обзора дня.",
+                _to_records(),
+            ),
+        )
 
 
 @dp.callback_query(F.data == "admin_appointment_history")
@@ -204,26 +783,19 @@ async def admin_appointment_history(callback: CallbackQuery, page: int = 0):
         history = await api_request("GET", "/admin/appointments/history/", api_key=current_api_key.get())
 
         if not history:
-            text = "📜 <b>История записей</b>\n\nПока здесь пусто."
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔙 К записям", callback_data="admin_all_appointments")]
-            ])
-            await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+            await show(callback.message, ui.empty_list("История записей"))
             return
 
         await render_appointment_list(
             callback,
             appointments=history,
-            title="📜 История записей",
+            title="История записей",
             list_source="history",
             page=page,
         )
 
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard("admin_all_appointments", "🔙 К записям"))
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить историю"), reply_markup=back_keyboard("admin_all_appointments", "🔙 К записям"), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить историю", _to_records()))
 
 
 @dp.callback_query(F.data.startswith("history_page:"))
@@ -240,45 +812,15 @@ async def render_appointment_list(callback: CallbackQuery, appointments: list, t
     list_source и page используются для callback_data, чтобы карточка
     знала, куда возвращаться ("Назад к списку").
     """
-    items_per_page = 8
-    start_idx = page * items_per_page
-    end_idx = start_idx + items_per_page
-    page_items = appointments[start_idx:end_idx]
-    total_pages = max((len(appointments) + items_per_page - 1) // items_per_page, 1)
-
-    text = f"{title} · {len(appointments)}\n\n"
-    if total_pages > 1:
-        text += f"<i>Страница {page + 1} из {total_pages}</i>\n\n"
-    text += "Нажмите на запись, чтобы открыть детали."
-
-    keyboard_buttons = []
-
-    for apt in page_items:
-        start = datetime.fromisoformat(apt["start_time"])
-        start_local = utc_to_local(start)
-        apt_status = apt.get("status", "scheduled")
-        emoji, _ = status_label(apt_status)
-
-        button_text = f"{emoji} {start_local.strftime('%d.%m %H:%M')} · {apt['client_name']} · {apt['service']['name']}"
-        keyboard_buttons.append([
-            InlineKeyboardButton(
-                text=button_text,
-                callback_data=f"apt_card:{list_source}:{page}:{apt['id']}"
-            )
-        ])
-
-    pagination_buttons = []
-    if page > 0:
-        pagination_buttons.append(InlineKeyboardButton(text="⬅️", callback_data=f"{list_source}_page:{page - 1}"))
-    if end_idx < len(appointments):
-        pagination_buttons.append(InlineKeyboardButton(text="➡️", callback_data=f"{list_source}_page:{page + 1}"))
-    if pagination_buttons:
-        keyboard_buttons.append(pagination_buttons)
-
-    keyboard_buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_all_appointments")])
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    hint = "Отметьте, как прошёл визит." if list_source == "filter_unmarked" else None
+    await show(callback.message, ui.appointment_list(
+        _parse_all(appointments),
+        list_title=title,
+        list_source=list_source,
+        page=page,
+        with_date=list_source != "filter_today",
+        hint=hint,
+    ))
 
 
 @dp.callback_query(F.data.startswith("apt_filter:"))
@@ -287,8 +829,7 @@ async def show_filtered_appointments(callback: CallbackQuery, page: int = 0, fil
     try:
         await callback.answer()
     except Exception:
-        # callback уже мог быть отвечен раньше (например, при вызове после
-        # смены статуса записи через show_alert=True) — это не ошибка.
+        # callback уже мог быть отвечен раньше — это не ошибка.
         pass
 
     # filter_type передаётся явным параметром при вызове из других хендлеров
@@ -298,62 +839,41 @@ async def show_filtered_appointments(callback: CallbackQuery, page: int = 0, fil
         filter_type = callback.data.split(":")[1]
 
     try:
-        all_appointments = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
-
         # Для неотмеченных используем отдельный endpoint
         if filter_type == "unmarked":
-            all_appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
-    except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard("admin_all_appointments", "🔙 К записям"))
+            all_raw = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
         else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить записи"), reply_markup=back_keyboard("admin_all_appointments", "🔙 К записям"), parse_mode="HTML")
+            all_raw = await api_request("GET", "/admin/appointments/", api_key=current_api_key.get())
+    except Exception as e:
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить записи", _to_records()))
         return
 
-    # Фильтруем записи
-    now = datetime.now()
-    today = now.date()
+    # Фильтруем записи (по локальной дате бизнеса)
+    today = _today()
     tomorrow = today + timedelta(days=1)
     week_end = today + timedelta(days=7)
 
-    filtered = []
-
-    if filter_type == "unmarked":
-        filtered = all_appointments
+    if filter_type in ("unmarked", "all"):
+        filtered = list(all_raw)
     else:
-        for apt in all_appointments:
-            apt_start = datetime.fromisoformat(apt["start_time"])
-            apt_date = apt_start.date()
+        filtered = []
+        for raw in all_raw:
+            apt_date = utc_to_local(datetime.fromisoformat(raw["start_time"])).date()
+            if filter_type == "today" and apt_date == today or filter_type == "tomorrow" and apt_date == tomorrow or filter_type == "week" and today <= apt_date <= week_end:
+                filtered.append(raw)
+        # Повестка дня — по порядку времени
+        filtered.sort(key=lambda r: r["start_time"])
 
-            if filter_type == "today" and apt_date == today:
-                filtered.append(apt)
-            elif filter_type == "tomorrow" and apt_date == tomorrow:
-                filtered.append(apt)
-            elif filter_type == "week" and today <= apt_date <= week_end:
-                filtered.append(apt)
-            elif filter_type == "all":
-                filtered.append(apt)
-
-    filter_titles = {
-        "today": "📅 Записи на сегодня",
-        "tomorrow": "📆 Записи на завтра",
-        "week": "📊 Записи на неделю",
-        "all": "📋 Все записи",
-        "unmarked": "⏰ Записи без отметки"
-    }
+    list_title = ui.FILTER_TITLES[filter_type]
 
     if not filtered:
-        await callback.message.edit_text(
-            f"{filter_titles[filter_type]}\n\nЗдесь пока пусто.",
-            reply_markup=back_keyboard("admin_all_appointments", "🔙 К записям"),
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.empty_list(list_title))
         return
 
     await render_appointment_list(
         callback,
         appointments=filtered,
-        title=filter_titles[filter_type],
+        title=list_title,
         list_source=f"filter_{filter_type}",
         page=page,
     )
@@ -363,7 +883,7 @@ async def show_filtered_appointments(callback: CallbackQuery, page: int = 0, fil
 async def filter_page_handler(callback: CallbackQuery):
     """Пагинация для отфильтрованных списков"""
     source, page_str = callback.data.rsplit(":", 1)
-    filter_type = source.replace("filter_", "")
+    filter_type = source.replace("filter_", "").rsplit("_page", 1)[0] if source.endswith("_page") else source.replace("filter_", "")
     page = int(page_str)
     await show_filtered_appointments(callback, page=page, filter_type=filter_type)
 
@@ -389,51 +909,18 @@ async def show_appointment_card(callback: CallbackQuery):
         apt = next((a for a in appointments if a["id"] == appointment_id), None)
 
         if not apt:
-            await callback.answer("Эта запись больше недоступна", show_alert=True)
+            await show(callback.message, failure_screen(
+                "Эта запись больше недоступна",
+                keyboard(nav(back=f"apt_list_back:{list_source}:{page_str}", back_label="‹ К списку")),
+            ))
             return
 
-        start = datetime.fromisoformat(apt["start_time"])
-        end = datetime.fromisoformat(apt["end_time"])
-        start_local = utc_to_local(start)
-        end_local = utc_to_local(end)
-
-        apt_status = apt.get("status", "scheduled")
-        emoji, status_text = status_label(apt_status)
-
-        text = (
-            f"{emoji} <b>Запись на {start_local.strftime('%d.%m.%Y')}</b>\n\n"
-            f"⏰ Время       {start_local.strftime('%H:%M')}–{end_local.strftime('%H:%M')}\n"
-            f"👤 Клиент      {apt['client_name']}\n"
-            f"📱 Телефон     {apt.get('client_phone', 'не указан')}\n"
-            f"✂️ Услуга      {apt['service']['name']}\n"
-            f"💰 Стоимость   {apt['service']['price']}₽\n"
-            f"💼 Мастер      {apt['staff']['name']}\n"
-            f"📊 Статус      {status_text}"
-        )
-
-        action_rows = []
-        if list_source == "filter_unmarked":
-            action_rows.append([
-                InlineKeyboardButton(text="✅ Выполнено", callback_data=f"admin_status_completed:{appointment_id}:{list_source}:{page_str}"),
-                InlineKeyboardButton(text="❌ Не пришёл", callback_data=f"admin_status_no_show:{appointment_id}:{list_source}:{page_str}"),
-            ])
-        elif apt_status == "scheduled" and list_source != "history":
-            action_rows.append([
-                InlineKeyboardButton(text="🚫 Отменить запись", callback_data=f"admin_cancel_apt:{appointment_id}:{list_source}:{page_str}")
-            ])
-
-        action_rows.append([
-            InlineKeyboardButton(text="🔙 К списку", callback_data=f"apt_list_back:{list_source}:{page_str}")
-        ])
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=action_rows)
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+        await show(callback.message, ui.appointment_card(
+            parse_appt(apt, utc_to_local), list_source=list_source, page=page_str, today=_today(),
+        ))
 
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard())
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить запись"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить запись", _back()))
 
 
 @dp.callback_query(F.data.startswith("apt_list_back:"))
@@ -466,34 +953,18 @@ async def confirm_cancel_appointment(callback: CallbackQuery):
         apt = next((a for a in appointments if a["id"] == appointment_id), None)
 
         if not apt:
-            await callback.answer("Запись не найдена", show_alert=True)
+            await show(callback.message, failure_screen(
+                "Запись не найдена",
+                keyboard(nav(back=f"apt_list_back:{list_source}:{page}", back_label="‹ К списку")),
+            ))
             return
 
-        start = datetime.fromisoformat(apt["start_time"])
-        end = datetime.fromisoformat(apt["end_time"])
-        start_local = utc_to_local(start)
-        end_local = utc_to_local(end)
+        await show(callback.message, ui.confirm_cancel_apt(
+            parse_appt(apt, utc_to_local), list_source=list_source, page=page, today=_today(),
+        ))
 
-        text = (
-            "⚠️ <b>Отменить эту запись?</b>\n\n"
-            f"📅 {start_local.strftime('%d.%m.%Y')} · {start_local.strftime('%H:%M')}–{end_local.strftime('%H:%M')}\n"
-            f"👤 {apt['client_name']}\n"
-            f"✂️ {apt['service']['name']} · {apt['staff']['name']}\n\n"
-            "Клиент автоматически получит уведомление об отмене. "
-            "Это действие нельзя отменить."
-        )
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Да, отменить", callback_data=f"admin_confirm_cancel:{appointment_id}:{list_source}:{page}"),
-                InlineKeyboardButton(text="↩️ Не отменять", callback_data=f"apt_card:{list_source}:{page}:{appointment_id}")
-            ]
-        ])
-
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
-
-    except Exception as e:
-        await callback.message.edit_text(friendly_error_text("Не получилось загрузить запись"), reply_markup=back_keyboard(), parse_mode="HTML")
+    except Exception:
+        await show(callback.message, failure_screen("Не получилось загрузить запись", _back()))
 
 
 @dp.callback_query(F.data.startswith("admin_confirm_cancel:"))
@@ -508,189 +979,101 @@ async def execute_cancel_appointment(callback: CallbackQuery):
         # Отменяем запись через admin API
         # Backend сам создаст событие и отправит уведомление клиенту через poll_events
         await api_request("POST", f"/admin/appointments/{appointment_id}/cancel/", api_key=current_api_key.get())
-
-        text = (
-            "✅ <b>Запись отменена</b>\n\n"
-            "Клиент получит уведомление автоматически."
-        )
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📋 К записям", callback_data="admin_all_appointments")],
-            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="admin_back")]
-        ])
-
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+        await show(callback.message, ui.apt_cancelled())
 
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard())
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось отменить запись"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось отменить запись", _back()))
+
+
+async def _mark_appointment(callback: CallbackQuery, new_status: str, ok_text: str):
+    """Отметить запись как выполненную / «не пришёл» и обновить список «без отметки»."""
+    parts = callback.data.split(":")
+    appointment_id = int(parts[1])
+
+    try:
+        appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
+        apt = next((a for a in appointments if a["id"] == appointment_id), None)
+
+        if not apt:
+            await callback.answer("Запись не найдена", show_alert=True)
+            return
+
+        await api_request(
+            "POST",
+            f"/admin/appointments/{appointment_id}/update-status/",
+            params={"client_id": apt["client_id"], "new_status": new_status},
+            api_key=current_api_key.get()
+        )
+
+        await callback.answer(ok_text)
+        await show_filtered_appointments(callback, page=0, filter_type="unmarked")
+
+    except Exception as e:
+        error_msg = "Слишком много запросов" if "RATE_LIMIT" in str(e) else "Не получилось обновить статус"
+        await callback.answer(error_msg, show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("admin_status_completed:"))
 async def mark_appointment_completed(callback: CallbackQuery):
     """Отметить запись как выполненную"""
-    await callback.answer()
-
-    parts = callback.data.split(":")
-    appointment_id = int(parts[1])
-
-    try:
-        appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
-        apt = next((a for a in appointments if a["id"] == appointment_id), None)
-
-        if not apt:
-            await callback.answer("Запись не найдена", show_alert=True)
-            return
-
-        await api_request(
-            "POST",
-            f"/admin/appointments/{appointment_id}/update-status/",
-            params={"client_id": apt["client_id"], "new_status": "completed"},
-            api_key=current_api_key.get()
-        )
-
-        await callback.answer("✅ Отмечено как выполненное", show_alert=True)
-
-        await show_filtered_appointments(callback, page=0, filter_type="unmarked")
-
-    except Exception as e:
-        error_msg = "⏳ Слишком много запросов" if "RATE_LIMIT" in str(e) else "❌ Не получилось обновить статус"
-        await callback.answer(error_msg, show_alert=True)
+    await _mark_appointment(callback, "completed", "Отмечено: выполнено")
 
 
 @dp.callback_query(F.data.startswith("admin_status_no_show:"))
 async def mark_appointment_no_show(callback: CallbackQuery):
     """Отметить запись как 'не пришел'"""
-    await callback.answer()
+    await _mark_appointment(callback, "no_show", "Отмечено: клиент не пришёл")
 
-    parts = callback.data.split(":")
-    appointment_id = int(parts[1])
 
-    try:
-        appointments = await api_request("GET", "/admin/appointments/unmarked/", api_key=current_api_key.get())
-        apt = next((a for a in appointments if a["id"] == appointment_id), None)
-
-        if not apt:
-            await callback.answer("Запись не найдена", show_alert=True)
-            return
-
-        await api_request(
-            "POST",
-            f"/admin/appointments/{appointment_id}/update-status/",
-            params={"client_id": apt["client_id"], "new_status": "no_show"},
-            api_key=current_api_key.get()
-        )
-
-        await callback.answer("Отмечено: клиент не пришёл", show_alert=True)
-
-        await show_filtered_appointments(callback, page=0, filter_type="unmarked")
-
-    except Exception as e:
-        error_msg = "⏳ Слишком много запросов" if "RATE_LIMIT" in str(e) else "❌ Не получилось обновить статус"
-        await callback.answer(error_msg, show_alert=True)
-
+# ───────────────────────── Сотрудники и услуги (меню) ─────
 
 @dp.callback_query(F.data == "admin_manage_staffs")
-async def admin_manage_staffs(callback: CallbackQuery):
+async def admin_manage_staffs(callback: CallbackQuery, state: FSMContext):
     """Меню управления сотрудниками"""
+    await state.clear()
     await callback.answer()
     try:
         staffs = await api_request("GET", "/admin/staffs/", api_key=current_api_key.get())
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard())
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить сотрудников"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить сотрудников", _back()))
         return
 
-    text = "👥 <b>Сотрудники</b>\n\n"
-
-    if staffs:
-        for staff in staffs:
-            text += f"• {staff.get('name')} — {staff.get('role', 'без роли')}\n"
-    else:
-        text += "Пока никого не добавили.\n\nДобавьте первого сотрудника, чтобы клиенты могли к нему записываться."
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Добавить сотрудника", callback_data="admin_add_staff")],
-        [InlineKeyboardButton(text="🔗 Привязать услуги", callback_data="admin_assign_services")] if staffs else [],
-        [InlineKeyboardButton(text="🗑 Удалить сотрудника", callback_data="admin_delete_staff")] if staffs else [],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_back")]
-    ])
-    keyboard.inline_keyboard = [row for row in keyboard.inline_keyboard if row]
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    await show(callback.message, ui.staffs_menu(staffs))
 
 
 @dp.callback_query(F.data == "admin_manage_services")
-async def admin_manage_services(callback: CallbackQuery):
+async def admin_manage_services(callback: CallbackQuery, state: FSMContext):
     """Меню управления услугами"""
+    await state.clear()
     await callback.answer()
     try:
         services = await api_request("GET", "/admin/services/", api_key=current_api_key.get())
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard())
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить услуги"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить услуги", _back()))
         return
 
-    text = "🛠️ <b>Услуги</b>\n\n"
+    await show(callback.message, ui.services_menu(services))
 
-    if services:
-        for service in services:
-            text += f"• {service.get('name')} — {service.get('price', '0')}₽, {service.get('duration_minutes', '0')} мин\n"
-    else:
-        text += "Пока ни одной услуги не добавлено.\n\nДобавьте первую услугу, чтобы клиенты могли на неё записаться."
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Добавить услугу", callback_data="admin_add_service")],
-        [InlineKeyboardButton(text="🗑 Удалить услугу", callback_data="admin_delete_service")] if services else [],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_back")]
-    ])
-    keyboard.inline_keyboard = [row for row in keyboard.inline_keyboard if row]
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
-
+# ───────────────────────── Создание записи админом ────────
 
 @dp.callback_query(F.data == "admin_create_appointment")
 async def admin_create_appointment_start(callback: CallbackQuery, state: FSMContext):
     """Начало создания записи администратором"""
     await callback.answer()
+    await state.clear()
 
     try:
         services = await api_request("GET", "/api/v1/services/", api_key=current_api_key.get())
 
         if not services:
-            await callback.message.edit_text(
-                "🤷 <b>Сначала нужны услуги и сотрудники</b>\n\n"
-                "Добавьте хотя бы одну услугу, прежде чем создавать запись вручную.",
-                reply_markup=back_keyboard(),
-                parse_mode="HTML"
-            )
+            await show(callback.message, ui.book_no_services())
             return
 
-        buttons = []
-        for service in services:
-            buttons.append([InlineKeyboardButton(
-                text=f"✂️ {service['name']} · {service['price']}₽ · {service['duration_minutes']} мин",
-                callback_data=f"admin_book_service:{service['id']}"
-            )])
-
-        buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="admin_book_cancel")])
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await callback.message.edit_text(
-            "➕ <b>Новая запись · Шаг 1 из 4</b>\n\nВыберите услугу:",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.book_services(services))
         await state.set_state(AdminBookingStates.choosing_service)
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard())
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить услуги"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить услуги", _back()))
 
 
 @dp.callback_query(F.data == "admin_book_cancel")
@@ -711,11 +1094,7 @@ async def admin_book_select_service(callback: CallbackQuery, state: FSMContext):
         services = await api_request("GET", "/api/v1/services/", api_key=current_api_key.get())
         service = next((s for s in services if s["id"] == service_id), None)
         if not service:
-            await callback.message.edit_text(
-                friendly_error_text("Эта услуга больше недоступна"),
-                reply_markup=back_keyboard(),
-                parse_mode="HTML"
-            )
+            await show(callback.message, failure_screen("Эта услуга больше недоступна", _back()))
             await state.clear()
             return
 
@@ -729,37 +1108,17 @@ async def admin_book_select_service(callback: CallbackQuery, state: FSMContext):
         staffs = await api_request("GET", f"/api/v1/services/{service_id}/staffs/", api_key=current_api_key.get())
 
         if not staffs:
-            await callback.message.edit_text(
-                "🤷 <b>Нет мастеров для этой услуги</b>\n\n"
-                "Привяжите сотрудника к услуге, прежде чем создавать запись.",
-                reply_markup=back_keyboard(),
-                parse_mode="HTML"
-            )
+            await show(callback.message, ui.book_no_staff())
             await state.clear()
             return
 
-        buttons = []
-        for staff in staffs:
-            buttons.append([InlineKeyboardButton(
-                text=f"👤 {staff['name']} · {staff['role']}",
-                callback_data=f"admin_book_staff:{staff['id']}"
-            )])
-        buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="admin_book_cancel")])
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await callback.message.edit_text(
-            f"➕ <b>Новая запись · Шаг 2 из 4</b>\n\n"
-            f"✅ Услуга: {service['name']}\n\n"
-            f"Выберите мастера:",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
+        await state.update_data(staff_names={str(s["id"]): s["name"] for s in staffs})
+        await show(callback.message, ui.book_staffs(
+            staffs, service=service["name"], price=service["price"], duration=service["duration_minutes"],
+        ))
         await state.set_state(AdminBookingStates.choosing_staff)
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.", reply_markup=back_keyboard())
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить мастеров"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить мастеров", _back()))
         await state.clear()
 
 
@@ -772,15 +1131,12 @@ async def admin_book_select_staff(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     service_id = data.get("service_id")
     if not service_id:
-        await callback.message.edit_text(
-            friendly_error_text("Данные потерялись, начните заново"),
-            reply_markup=back_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Данные потерялись, начните заново", _back()))
         await state.clear()
         return
 
-    await state.update_data(staff_id=staff_id)
+    staff_name = (data.get("staff_names") or {}).get(str(staff_id), "")
+    await state.update_data(staff_id=staff_id, staff_name=staff_name)
 
     try:
         free_days = await api_request(
@@ -790,55 +1146,34 @@ async def admin_book_select_staff(callback: CallbackQuery, state: FSMContext):
             api_key=current_api_key.get()
         )
     except Exception:
-        await callback.message.edit_text(
-            friendly_error_text("Не получилось загрузить свободные дни"),
-            reply_markup=back_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Не получилось загрузить свободные дни", _back()))
         await state.clear()
         return
 
     if isinstance(free_days, dict):
         free_days = free_days.get("days", []) or list(free_days.values())
 
-    if not free_days or not isinstance(free_days, list):
-        await callback.message.edit_text(
-            "📭 <b>Нет свободных слотов</b>\n\n"
-            "У этого мастера нет свободного времени на ближайший месяц.",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML"
-        )
+    days: list[tuple[date, object]] = []
+    if isinstance(free_days, list):
+        for day in free_days:
+            date_value = day.get("date") if isinstance(day, dict) else str(day)
+            count = day.get("slots_count") if isinstance(day, dict) else None
+            if not date_value:
+                continue
+            try:
+                days.append((datetime.strptime(date_value, "%Y-%m-%d").date(), count))
+            except ValueError:
+                continue
+
+    if not days:
+        await show(callback.message, ui.book_no_days())
         await state.clear()
         return
 
-    buttons = []
-    for day in free_days[:14]:
-        date_value = day.get("date") if isinstance(day, dict) else str(day)
-        slots_count = day.get("slots_count", "?") if isinstance(day, dict) else "?"
-        if not date_value:
-            continue
-        try:
-            date_obj = datetime.strptime(date_value, "%Y-%m-%d")
-        except ValueError:
-            continue
-        buttons.append([InlineKeyboardButton(
-            text=f"{date_obj.strftime('%d.%m')} · {slots_count} св.",
-            callback_data=f"admin_book_date:{date_value}"
-        )])
-
-    buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="admin_book_cancel")])
-
     data = await state.get_data()
-    service_name = data.get("service_name", "")
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await callback.message.edit_text(
-        f"➕ <b>Новая запись · Шаг 3 из 4</b>\n\n"
-        f"✅ Услуга: {service_name}\n\n"
-        f"Выберите дату:",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
+    await show(callback.message, ui.book_dates(
+        days, service_id=service_id, **_booking_ctx(data),
+    ))
     await state.set_state(AdminBookingStates.choosing_date)
 
 
@@ -851,14 +1186,9 @@ async def admin_book_select_date(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     staff_id = data.get("staff_id")
     service_id = data.get("service_id")
-    service_name = data.get("service_name", "")
 
     if not staff_id or not service_id:
-        await callback.message.edit_text(
-            friendly_error_text("Данные потерялись, начните заново"),
-            reply_markup=back_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Данные потерялись, начните заново", _back()))
         await state.clear()
         return
 
@@ -872,20 +1202,12 @@ async def admin_book_select_date(callback: CallbackQuery, state: FSMContext):
             api_key=current_api_key.get()
         )
     except Exception:
-        await callback.message.edit_text(
-            friendly_error_text("Не получилось загрузить свободное время"),
-            reply_markup=back_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Не получилось загрузить свободное время", _back()))
         await state.clear()
         return
 
     if not free_slots or (isinstance(free_slots, dict) and "detail" in free_slots):
-        await callback.message.edit_text(
-            "📭 <b>На эту дату нет свободных мест</b>\n\nВыберите другой день.",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.book_no_slots())
         await state.clear()
         return
 
@@ -899,43 +1221,23 @@ async def admin_book_select_date(callback: CallbackQuery, state: FSMContext):
             dt = datetime.fromisoformat(str(slot_value))
         except Exception:
             continue
-        local_dt = utc_to_local(dt)
-        times.append(local_dt.strftime("%H:%M"))
+        times.append(utc_to_local(dt).strftime("%H:%M"))
         time_values.append(str(slot_value))
 
     if not times:
-        await callback.message.edit_text(
-            "📭 <b>На эту дату нет свободных мест</b>\n\nВыберите другой день.",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.book_no_slots())
         await state.clear()
         return
 
     await state.update_data(available_slots=time_values)
 
-    buttons = []
-    row = []
-    for idx, time_str in enumerate(times):
-        row.append(InlineKeyboardButton(text=time_str, callback_data=f"admin_book_time:{idx}"))
-        if len(row) == 4:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
-    buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="admin_book_cancel")])
-
-    date_obj = datetime.strptime(date_str, "%Y-%m-%d")
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await callback.message.edit_text(
-        f"➕ <b>Новая запись · Шаг 4 из 4</b>\n\n"
-        f"✅ Услуга: {service_name}\n"
-        f"✅ Дата: {date_obj.strftime('%d.%m.%Y')}\n\n"
-        f"Выберите время:",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
+    await show(callback.message, ui.book_slots(
+        times,
+        staff_id=staff_id,
+        **_booking_ctx(data),
+        day=datetime.strptime(date_str, "%Y-%m-%d").date(),
+        today=_today(),
+    ))
     await state.set_state(AdminBookingStates.choosing_time)
 
 
@@ -947,7 +1249,7 @@ async def admin_book_select_time(callback: CallbackQuery, state: FSMContext):
     try:
         slot_idx = int(callback.data.split(":")[1])
     except (ValueError, IndexError):
-        await callback.message.edit_text(friendly_error_text("Не получилось определить время"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, failure_screen("Не получилось определить время", _back()))
         await state.clear()
         return
 
@@ -955,7 +1257,7 @@ async def admin_book_select_time(callback: CallbackQuery, state: FSMContext):
     available_slots = data.get("available_slots", [])
 
     if slot_idx >= len(available_slots):
-        await callback.message.edit_text(friendly_error_text("Это время больше недоступно"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, failure_screen("Это время больше недоступно", _back()))
         await state.clear()
         return
 
@@ -965,58 +1267,66 @@ async def admin_book_select_time(callback: CallbackQuery, state: FSMContext):
     try:
         start_time = datetime.fromisoformat(start_time_str)
     except Exception:
-        await callback.message.edit_text(friendly_error_text("Не получилось обработать время"), reply_markup=back_keyboard(), parse_mode="HTML")
+        await show(callback.message, failure_screen("Не получилось обработать время", _back()))
         await state.clear()
         return
 
     end_time = start_time + timedelta(minutes=duration_minutes)
 
-    await state.update_data(start_time=start_time.isoformat(), end_time=end_time.isoformat())
-
-    await callback.message.edit_text(
-        "✏️ <b>Имя клиента</b>\n\nВведите имя клиента, на которого оформляем запись:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="admin_book_cancel")]]),
-        parse_mode="HTML"
+    await state.update_data(
+        start_time=start_time.isoformat(),
+        end_time=end_time.isoformat(),
+        ui_msg_id=callback.message.message_id,
     )
+
+    data = await state.get_data()
+    await show(callback.message, ui.book_ask_name(**_booking_ctx(data), **_booking_slot_ctx(data)))
     await state.set_state(AdminBookingStates.entering_name)
 
 
 @dp.message(AdminBookingStates.entering_name)
 async def admin_book_enter_name(message: Message, state: FSMContext):
     """Получение имени клиента"""
-    client_name = message.text.strip()
+    client_name = (message.text or "").strip()
+    data = await state.get_data()
     if not client_name:
-        await message.answer("Имя не может быть пустым. Введите имя клиента:")
+        await flow_reply(message, state, ui.book_ask_name(
+            **_booking_ctx(data), **_booking_slot_ctx(data), error="Имя не может быть пустым",
+        ))
         return
 
     await state.update_data(client_name=client_name)
-    safe_client_name = html.escape(client_name)
-    await message.answer(
-        f"📞 <b>Имя: {safe_client_name}</b>\n\nВведите номер телефона клиента:\nНапример: +79991234567",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="admin_book_cancel")]]),
-        parse_mode="HTML"
-    )
+    await flow_reply(message, state, ui.book_ask_phone(
+        name=client_name, **_booking_ctx(data), **_booking_slot_ctx(data),
+    ))
     await state.set_state(AdminBookingStates.entering_phone)
 
 
 @dp.message(AdminBookingStates.entering_phone)
 async def admin_book_enter_phone(message: Message, state: FSMContext):
     """Получение телефона и создание записи администратором"""
-    phone = message.text.strip()
+    phone = (message.text or "").strip()
+    data = await state.get_data()
+
     if not phone or len(phone) < 10:
-        await message.answer("Похоже, номер указан неверно. Попробуйте ещё раз, например: +79991234567")
+        await flow_reply(message, state, ui.book_ask_phone(
+            name=data.get("client_name") or "", **_booking_ctx(data), **_booking_slot_ctx(data),
+            error="Похоже, номер указан неверно. Попробуйте ещё раз",
+        ))
         return
 
-    data = await state.get_data()
     client_name = data.get("client_name")
     start_time = data.get("start_time")
     end_time = data.get("end_time")
     service_id = data.get("service_id")
     staff_id = data.get("staff_id")
 
-    if not all([client_name, start_time, end_time, service_id, staff_id]):
-        await message.answer(friendly_error_text("Данные потерялись, начните заново"), parse_mode="HTML")
+    async def finish(screen: Screen):
+        await flow_reply(message, state, screen)
         await state.clear()
+
+    if not all([client_name, start_time, end_time, service_id, staff_id]):
+        await finish(failure_screen("Данные потерялись, начните заново", _back()))
         return
 
     # У клиентов, созданных вручную администратором, нет реального Telegram ID.
@@ -1035,11 +1345,7 @@ async def admin_book_enter_phone(message: Message, state: FSMContext):
             api_key=current_api_key.get()
         )
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await message.answer("⏳ Слишком много запросов. Подождите немного.")
-        else:
-            await message.answer(friendly_error_text("Не получилось сохранить данные клиента"), parse_mode="HTML")
-        await state.clear()
+        await finish(api_error_screen(e, "Не получилось сохранить данные клиента", _back()))
         return
 
     client_id = None
@@ -1049,8 +1355,7 @@ async def admin_book_enter_phone(message: Message, state: FSMContext):
             client_id = client_obj.get("id")
 
     if not client_id:
-        await message.answer(friendly_error_text("Не получилось определить клиента"), parse_mode="HTML")
-        await state.clear()
+        await finish(failure_screen("Не получилось определить клиента", _back()))
         return
 
     appointment_data = {
@@ -1065,120 +1370,496 @@ async def admin_book_enter_phone(message: Message, state: FSMContext):
     try:
         result = await api_request("POST", "/api/v1/appointments/create/", appointment_data, api_key=current_api_key.get())
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await message.answer("⏳ Слишком много запросов. Подождите немного.")
-        elif "APPOINTMENT_LIMIT_REACHED" in str(e):
-            await message.answer(
-                "📌 <b>У клиента уже максимум активных записей</b>\n\n"
-                "Отмените одну из существующих записей клиента, прежде чем создавать новую.",
-                parse_mode="HTML"
-            )
+        if "APPOINTMENT_LIMIT_REACHED" in str(e):
+            await finish(ui.book_limit())
         else:
-            await message.answer(friendly_error_text("Не получилось создать запись"), parse_mode="HTML")
-        await state.clear()
+            await finish(api_error_screen(e, "Не получилось создать запись", _back()))
         return
 
-    start_dt = datetime.fromisoformat(start_time)
-    end_dt = datetime.fromisoformat(end_time)
-    start_local = utc_to_local(start_dt)
-    end_local = utc_to_local(end_dt)
-    safe_client_name = html.escape(str(client_name or ""))
+    await finish(ui.book_done(
+        service=result["service"]["name"],
+        staff=result["staff"]["name"],
+        client=client_name,
+        start=utc_to_local(datetime.fromisoformat(start_time)),
+        end=utc_to_local(datetime.fromisoformat(end_time)),
+        today=_today(),
+    ))
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 К записям", callback_data="admin_all_appointments")],
-        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="admin_back")]
-    ])
 
-    await message.answer(
-        f"✅ <b>Готово! Запись создана</b>\n\n"
-        f"✂️ Услуга: {result['service']['name']}\n"
-        f"👤 Мастер: {result['staff']['name']}\n"
-        f"🙋 Клиент: {safe_client_name}\n"
-        f"📅 Дата: {start_local.strftime('%d.%m.%Y')}\n"
-        f"⏰ Время: {start_local.strftime('%H:%M')}–{end_local.strftime('%H:%M')}",
-        reply_markup=keyboard,
-        parse_mode="HTML"
+# ───────────────────────── График работы ──────────────────
+
+def _schedule_back() -> InlineKeyboardMarkup:
+    return keyboard(nav(back="admin_manage_schedule"))
+
+
+def _settings_back() -> InlineKeyboardMarkup:
+    return keyboard(nav(back="admin_settings"))
+
+
+async def _business_profile(user) -> dict:
+    profile = await get_client_profile(user.id, user.first_name or "", user.username)
+    return profile if isinstance(profile, dict) else {}
+
+
+async def _show_schedule(message, user) -> None:
+    profile = await _business_profile(user)
+    await show(
+        message,
+        ui.schedule_menu(
+            profile.get("business_settings"),
+            profile.get("business_name"),
+        ),
     )
-    await state.clear()
 
 
-@dp.callback_query(F.data == "admin_back")
-async def admin_back(callback: CallbackQuery):
-    """Вернуться в админ-панель"""
+async def _show_business_profile(message, user) -> None:
+    profile = await _business_profile(user)
+    await show(
+        message,
+        ui.business_profile_screen(
+            profile.get("business_name"),
+            profile.get("business_bio"),
+        ),
+    )
+
+
+async def _start_business_profile_edit(
+    callback: CallbackQuery,
+    state: FSMContext,
+    field: str,
+) -> None:
     await callback.answer()
-    await send_admin_panel(callback.message, edit=True)
+    try:
+        profile = await _business_profile(callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить данные бизнеса", _settings_back()))
+        return
+
+    bio = profile.get("business_bio")
+    if isinstance(bio, str):
+        bio = {"description": bio}
+    current = bio.get(field) if isinstance(bio, dict) else None
+    await state.update_data(
+        ui_msg_id=callback.message.message_id,
+        business_bio_field=field,
+        business_bio_current=current,
+    )
+    await show(callback.message, ui.ask_business_profile_field(field, current))
+    await state.set_state(AdminStates.update_business_bio)
+
+
+async def _patch_business(message, user, updates: dict, error_text: str) -> bool:
+    try:
+        await api_request("PATCH", "/admin/business/", updates)
+        await _show_schedule(message, user)
+        return True
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(message, api_error_screen(exc, error_text, _schedule_back()))
+        return False
+
+
+@dp.callback_query(F.data == "admin_settings")
+async def admin_settings(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    await show(callback.message, ui.settings_menu())
 
 
 @dp.callback_query(F.data == "admin_manage_schedule")
-async def admin_manage_schedule(callback: CallbackQuery):
+async def admin_manage_schedule(callback: CallbackQuery, state: FSMContext):
     """Меню управления графиком работы"""
+    await state.clear()
     await callback.answer()
+    try:
+        await _show_schedule(callback.message, callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить настройки бизнеса", _schedule_back()))
 
-    text = (
-        "📅 <b>График работы</b>\n\n"
-        "Здесь можно:\n"
-        "• отметить выходной день\n"
-        "• задать особое время работы на конкретную дату\n"
-        "• посмотреть все исключения из обычного графика"
+
+@dp.callback_query(F.data == "admin_business_profile")
+async def admin_business_profile(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    try:
+        await _show_business_profile(callback.message, callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить данные бизнеса", _settings_back()))
+
+
+@dp.callback_query(F.data == "admin_edit_business_name")
+async def admin_edit_business_name(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        profile = await _business_profile(callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить данные бизнеса", _settings_back()))
+        return
+    await state.update_data(ui_msg_id=callback.message.message_id)
+    await show(callback.message, ui.ask_business_name(profile.get("business_name")))
+    await state.set_state(AdminStates.update_business_name)
+
+
+@dp.message(AdminStates.update_business_name)
+async def process_business_name(message: Message, state: FSMContext):
+    name = (message.text or "").strip()
+    if not 2 <= len(name) <= 50:
+        await flow_reply(
+            message, state,
+            ui.ask_business_name(None, "Введите название длиной от 2 до 50 символов."),
+        )
+        return
+    try:
+        await api_request("PATCH", "/admin/business/", {"name": name})
+        await state.clear()
+        await _show_business_profile(message, message.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await flow_reply(message, state, api_error_screen(exc, "Не получилось обновить название", _settings_back()))
+        return
+
+
+@dp.callback_query(F.data == "admin_edit_business_bio")
+async def admin_edit_business_bio(callback: CallbackQuery, state: FSMContext):
+    await _start_business_profile_edit(callback, state, "description")
+
+
+@dp.callback_query(F.data == "admin_edit_business_address")
+async def admin_edit_business_address(callback: CallbackQuery, state: FSMContext):
+    await _start_business_profile_edit(callback, state, "address")
+
+
+@dp.callback_query(F.data == "admin_edit_business_contacts")
+async def admin_edit_business_contacts(callback: CallbackQuery, state: FSMContext):
+    await _start_business_profile_edit(callback, state, "contacts")
+
+
+@dp.message(AdminStates.update_business_bio)
+async def process_business_bio(message: Message, state: FSMContext):
+    state_data = await state.get_data()
+    field = state_data.get("business_bio_field", "description")
+    current = state_data.get("business_bio_current")
+    bio_value = message.text
+    if bio_value is None:
+        await flow_reply(
+            message,
+            state,
+            ui.ask_business_profile_field(field, current, "Отправьте значение текстом."),
+        )
+        return
+    bio_value = bio_value.strip()
+    if not bio_value:
+        await flow_reply(
+            message,
+            state,
+            ui.ask_business_profile_field(field, current, "Значение не должно быть пустым. Для очистки отправьте дефис (-)."),
+        )
+        return
+    if bio_value != "-" and len(bio_value) > {
+        "description": 2000,
+        "address": 500,
+        "contacts": 1000,
+    }.get(field, 2000):
+        await flow_reply(
+            message,
+            state,
+            ui.ask_business_profile_field(field, current, "Слишком длинное значение. Попробуйте сократить текст."),
+        )
+        return
+    try:
+        await api_request(
+            "PATCH",
+            "/admin/business/",
+            {"bio": {field: None if bio_value == "-" else bio_value}},
+        )
+        await state.clear()
+        await _show_business_profile(message, message.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await flow_reply(
+            message,
+            state,
+            api_error_screen(exc, "Не получилось обновить данные бизнеса", _settings_back()),
+        )
+
+
+@dp.callback_query(F.data == "admin_clear_business_bio")
+async def admin_clear_business_bio(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.clear()
+    try:
+        await api_request("PATCH", "/admin/business/", {"bio": {"description": None}})
+        await _show_business_profile(callback.message, callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось очистить описание бизнеса", _settings_back()))
+
+
+@dp.callback_query(F.data == "admin_edit_working_hours")
+async def admin_edit_working_hours(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        profile = await _business_profile(callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить настройки графика", _schedule_back()))
+        return
+    await state.update_data(ui_msg_id=callback.message.message_id)
+    await show(callback.message, ui.ask_working_hours(profile.get("business_settings")))
+    await state.set_state(AdminStates.update_business_hours)
+
+
+@dp.message(AdminStates.update_business_hours)
+async def process_business_hours(message: Message, state: FSMContext):
+    parts = (message.text or "").split()
+    try:
+        if len(parts) != 2:
+            raise ValueError
+        start, end = (datetime.strptime(part, "%H:%M").strftime("%H:%M") for part in parts)
+        if end <= start:
+            raise ValueError
+    except ValueError:
+        await flow_reply(
+            message, state,
+            ui.ask_working_hours(error="Введите два времени в формате ЧЧ:ММ; конец должен быть позже начала."),
+        )
+        return
+    try:
+        await api_request("PATCH", "/admin/business/", {
+            "working_hours_start": start,
+            "working_hours_end": end,
+        })
+        await state.clear()
+        await _show_schedule(message, message.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await flow_reply(message, state, api_error_screen(exc, "Не получилось обновить рабочее время", _schedule_back()))
+
+
+@dp.callback_query(F.data == "admin_edit_break")
+async def admin_edit_business_break(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        profile = await _business_profile(callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить настройки графика", _schedule_back()))
+        return
+    await state.update_data(ui_msg_id=callback.message.message_id)
+    await show(callback.message, ui.ask_business_break(profile.get("business_settings")))
+    await state.set_state(AdminStates.update_business_break)
+
+
+@dp.message(AdminStates.update_business_break)
+async def process_business_break(message: Message, state: FSMContext):
+    parts = (message.text or "").split()
+    try:
+        if len(parts) != 2:
+            raise ValueError
+        start, end = (datetime.strptime(part, "%H:%M").strftime("%H:%M") for part in parts)
+        if end <= start:
+            raise ValueError
+    except ValueError:
+        await flow_reply(
+            message, state,
+            ui.ask_business_break(error="Введите два времени в формате ЧЧ:ММ; конец должен быть позже начала."),
+        )
+        return
+    try:
+        await api_request("PATCH", "/admin/business/", {"break_start": start, "break_end": end})
+        await state.clear()
+        await _show_schedule(message, message.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await flow_reply(message, state, api_error_screen(exc, "Не получилось обновить перерыв", _schedule_back()))
+
+
+@dp.callback_query(F.data == "admin_clear_business_break")
+async def admin_clear_business_break(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.clear()
+    await _patch_business(
+        callback.message,
+        callback.from_user,
+        {"break_start": None, "break_end": None},
+        "Не получилось убрать перерыв",
     )
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Добавить исключение", callback_data="admin_add_exception")],
-        [InlineKeyboardButton(text="📋 Список исключений", callback_data="admin_list_exceptions")],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_back")]
-    ])
 
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+@dp.callback_query(F.data == "admin_edit_weekend_days")
+async def admin_edit_weekend_days(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        profile = await _business_profile(callback.from_user)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить настройки графика", _schedule_back()))
+        return
+    settings = profile.get("business_settings") or {}
+    selected = settings.get("weekend_days") or []
+    await state.update_data(
+        ui_msg_id=callback.message.message_id,
+        selected_weekend_days=selected.copy(),
+    )
+    await show(callback.message, ui.weekend_days_screen(selected))
+    await state.set_state(AdminStates.update_business_weekends)
+
+
+@dp.callback_query(F.data.regexp(r"^business_weekend_toggle_[0-6]$"))
+async def admin_toggle_weekend_day(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != AdminStates.update_business_weekends.state:
+        await callback.answer("Этот экран уже не активен")
+        return
+    await callback.answer()
+    data = await state.get_data()
+    selected = set(data.get("selected_weekend_days", []))
+    day = int(callback.data.rsplit("_", 1)[1])
+    if day in selected:
+        selected.remove(day)
+    else:
+        selected.add(day)
+    selected_days = sorted(selected)
+    await state.update_data(selected_weekend_days=selected_days)
+    await show(callback.message, ui.weekend_days_screen(selected_days))
+
+
+@dp.callback_query(F.data == "admin_save_weekend_days")
+async def admin_save_weekend_days(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != AdminStates.update_business_weekends.state:
+        await callback.answer("Этот экран уже не активен")
+        return
+    await callback.answer()
+    data = await state.get_data()
+    selected = data.get("selected_weekend_days", [])
+    if await _patch_business(
+        callback.message,
+        callback.from_user,
+        {"weekend_days": selected},
+        "Не получилось сохранить выходные",
+    ):
+        await state.clear()
+
+
+@dp.callback_query(F.data == "admin_edit_reminders")
+async def admin_edit_reminders(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        business = await api_request("GET", "/admin/business/")
+        if not isinstance(business, dict):
+            raise APIRequestError("API_ERROR", "Business response is invalid")
+        selected = business.get("reminder_intervals_minutes")
+        if (
+            not isinstance(selected, list)
+            or any(type(value) is not int or value <= 0 for value in selected)
+        ):
+            raise APIRequestError("API_ERROR", "Business response has invalid reminder intervals")
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(
+            callback.message,
+            api_error_screen(exc, "Не получилось загрузить настройки бизнеса", _settings_back()),
+        )
+        return
+    await state.clear()
+    await state.update_data(
+        ui_msg_id=callback.message.message_id,
+        selected_reminder_intervals=selected,
+    )
+    await show(callback.message, ui.reminder_intervals_screen(selected))
+    await state.set_state(AdminStates.update_business_reminders)
+
+
+@dp.callback_query(F.data.regexp(r"^reminder_toggle:\d+$"))
+async def admin_toggle_reminder_interval(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != AdminStates.update_business_reminders.state:
+        await callback.answer("Этот экран уже не активен")
+        return
+    minutes = int(callback.data.split(":")[1])
+    allowed = {value for value, _ in ui.REMINDER_PRESETS}
+    if minutes not in allowed:
+        await callback.answer("Неизвестный интервал")
+        return
+    await callback.answer()
+    data = await state.get_data()
+    selected = set(data.get("selected_reminder_intervals", []))
+    if minutes in selected:
+        selected.remove(minutes)
+    else:
+        selected.add(minutes)
+    selected_values = sorted(selected, reverse=True)
+    await state.update_data(selected_reminder_intervals=selected_values)
+    await show(callback.message, ui.reminder_intervals_screen(selected_values))
+
+
+@dp.callback_query(F.data == "reminder_clear")
+async def admin_clear_reminder_intervals(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != AdminStates.update_business_reminders.state:
+        await callback.answer("Этот экран уже не активен")
+        return
+    await callback.answer()
+    await state.update_data(selected_reminder_intervals=[])
+    await show(callback.message, ui.reminder_intervals_screen([]))
+
+
+@dp.callback_query(F.data == "reminder_save")
+async def admin_save_reminder_intervals(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != AdminStates.update_business_reminders.state:
+        await callback.answer("Этот экран уже не активен")
+        return
+    await callback.answer()
+    selected = sorted(set((await state.get_data()).get("selected_reminder_intervals", [])), reverse=True)
+    try:
+        result = await api_request(
+            "PATCH",
+            "/admin/business/",
+            {"reminder_intervals_minutes": selected},
+        )
+        saved = result.get("reminder_intervals_minutes") if isinstance(result, dict) else None
+        if not isinstance(saved, list):
+            raise APIRequestError("API_ERROR", "Updated business response is missing reminder intervals")
+        await state.clear()
+        await show(callback.message, ui.reminders_saved(saved))
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(
+            callback.message,
+            api_error_screen(exc, "Не получилось сохранить интервалы напоминаний", _settings_back()),
+        )
 
 
 @dp.callback_query(F.data == "admin_add_exception")
 async def admin_add_exception_start(callback: CallbackQuery, state: FSMContext):
     """Начало добавления исключения"""
     await callback.answer()
-
-    text = (
-        "📅 <b>Новое исключение · Шаг 1 из 2</b>\n\n"
-        "Введите дату в формате <code>ДД.ММ.ГГГГ</code>\n"
-        "Например: <code>09.05.2026</code>"
-    )
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="admin_manage_schedule")]
-    ])
-
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    await state.clear()
+    await state.update_data(ui_msg_id=callback.message.message_id)
+    await show(callback.message, ui.ask_exception_date(_today()))
     await state.set_state(AdminStates.waiting_exception_date)
+
+
+async def _exception_type_screen(state: FSMContext, date_str: str) -> Screen:
+    await state.update_data(exception_date=date_str)
+    await state.set_state(None)  # дальше выбор кнопкой; состояние вернём при вводе времени
+    return ui.choose_exception_type(datetime.strptime(date_str, "%Y-%m-%d").date(), _today())
 
 
 @dp.message(AdminStates.waiting_exception_date)
 async def process_exception_date(message: Message, state: FSMContext):
     """Обработка ввода даты для исключения"""
     try:
-        date_obj = datetime.strptime(message.text.strip(), "%d.%m.%Y")
-        date_str = date_obj.strftime("%Y-%m-%d")
-
-        await state.update_data(exception_date=date_str)
-
-        text = (
-            f"📅 <b>Новое исключение · Шаг 2 из 2</b>\n\n"
-            f"✅ Дата: {message.text}\n\n"
-            "Каким будет этот день?"
-        )
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Выходной (не работаем)", callback_data="exception_type_nonworking")],
-            [InlineKeyboardButton(text="⏰ Особое время работы", callback_data="exception_type_custom")],
-            [InlineKeyboardButton(text="🔙 Отменить", callback_data="admin_manage_schedule")]
-        ])
-
-        await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
-
+        date_obj = datetime.strptime((message.text or "").strip(), "%d.%m.%Y")
     except ValueError:
-        await message.answer(
-            "❌ Не получилось распознать дату. Используйте формат <code>ДД.ММ.ГГГГ</code>\n"
-            "Например: <code>09.05.2026</code>",
-            parse_mode="HTML"
-        )
+        await flow_reply(message, state, ui.ask_exception_date(
+            _today(), error="Не получилось распознать дату. Используйте формат ДД.ММ.ГГГГ",
+        ))
+        return
+
+    await flow_reply(message, state, await _exception_type_screen(state, date_obj.strftime("%Y-%m-%d")))
+
+
+@dp.callback_query(F.data.startswith("exc_date:"))
+async def exception_quick_date(callback: CallbackQuery, state: FSMContext):
+    """Быстрый выбор даты исключения кнопкой (сегодня / завтра / послезавтра)"""
+    await callback.answer()
+    date_str = callback.data.split(":", 1)[1]
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        await show(callback.message, failure_screen("Не получилось распознать дату", _schedule_back()))
+        await state.clear()
+        return
+
+    await state.update_data(ui_msg_id=callback.message.message_id)
+    await show(callback.message, await _exception_type_screen(state, date_str))
 
 
 @dp.callback_query(F.data == "exception_type_nonworking")
@@ -1190,11 +1871,7 @@ async def exception_type_nonworking(callback: CallbackQuery, state: FSMContext):
     date_str = data.get("exception_date")
 
     if not date_str:
-        await callback.message.edit_text(
-            friendly_error_text("Дата потерялась, начните заново"),
-            reply_markup=back_keyboard("admin_manage_schedule"),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Дата потерялась, начните заново", _schedule_back()))
         await state.clear()
         return
 
@@ -1204,24 +1881,12 @@ async def exception_type_nonworking(callback: CallbackQuery, state: FSMContext):
             f"/admin/schedule-exception/?date={date_str}&is_working=false",
             api_key=current_api_key.get()
         )
-
-        date_obj = datetime.strptime(date_str, "%Y-%m-%d")
-
-        text = (
-            "✅ <b>Выходной добавлен</b>\n\n"
-            f"📅 {date_obj.strftime('%d.%m.%Y')} — не работаем"
-        )
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📋 К списку исключений", callback_data="admin_list_exceptions")],
-            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="admin_back")]
-        ])
-
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+        day = datetime.strptime(date_str, "%Y-%m-%d").date()
+        await show(callback.message, ui.exception_off_saved(day, _today()))
         await state.clear()
 
-    except Exception as e:
-        await callback.message.edit_text(friendly_error_text("Не получилось сохранить исключение"), reply_markup=back_keyboard("admin_manage_schedule"), parse_mode="HTML")
+    except Exception:
+        await show(callback.message, failure_screen("Не получилось сохранить исключение", _schedule_back()))
         await state.clear()
 
 
@@ -1230,158 +1895,100 @@ async def exception_type_custom(callback: CallbackQuery, state: FSMContext):
     """Запрос времени начала для особого графика"""
     await callback.answer()
 
-    text = (
-        "⏰ <b>Особое время работы</b>\n\n"
-        "Введите время начала работы в формате <code>ЧЧ:ММ</code>\n"
-        "Например: <code>10:00</code>"
-    )
+    data = await state.get_data()
+    date_str = data.get("exception_date")
+    if not date_str:
+        await show(callback.message, failure_screen("Дата потерялась, начните заново", _schedule_back()))
+        await state.clear()
+        return
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="admin_manage_schedule")]
-    ])
-
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    await state.update_data(ui_msg_id=callback.message.message_id)
+    await show(callback.message, ui.ask_custom_start(datetime.strptime(date_str, "%Y-%m-%d").date()))
     await state.set_state(AdminStates.waiting_custom_start)
+
+
+def _exception_day(data: dict) -> date | None:
+    raw = data.get("exception_date")
+    return datetime.strptime(raw, "%Y-%m-%d").date() if raw else None
 
 
 @dp.message(AdminStates.waiting_custom_start)
 async def process_custom_start_time(message: Message, state: FSMContext):
     """Обработка времени начала"""
+    data = await state.get_data()
     try:
-        datetime.strptime(message.text.strip(), "%H:%M")
-
-        await state.update_data(custom_start=message.text.strip())
-
-        text = (
-            f"⏰ Начало: <b>{message.text}</b>\n\n"
-            "Теперь введите время окончания работы в формате <code>ЧЧ:ММ</code>\n"
-            "Например: <code>16:00</code>"
-        )
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Отменить", callback_data="admin_manage_schedule")]
-        ])
-
-        await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
-        await state.set_state(AdminStates.waiting_custom_end)
-
+        start = datetime.strptime((message.text or "").strip(), "%H:%M").strftime("%H:%M")
     except ValueError:
-        await message.answer(
-            "❌ Не получилось распознать время. Используйте формат <code>ЧЧ:ММ</code>\n"
-            "Например: <code>10:00</code>",
-            parse_mode="HTML"
-        )
+        await flow_reply(message, state, ui.ask_custom_start(
+            _exception_day(data), error="Не получилось распознать время. Используйте формат ЧЧ:ММ",
+        ))
+        return
+
+    await state.update_data(custom_start=start)
+    await flow_reply(message, state, ui.ask_custom_end(start, _exception_day(data)))
+    await state.set_state(AdminStates.waiting_custom_end)
 
 
 @dp.message(AdminStates.waiting_custom_end)
 async def process_custom_end_time(message: Message, state: FSMContext):
     """Обработка времени окончания и создание исключения"""
+    data = await state.get_data()
+    date_str = data.get("exception_date")
+    custom_start = data.get("custom_start")
+
     try:
-        datetime.strptime(message.text.strip(), "%H:%M")
+        custom_end = datetime.strptime((message.text or "").strip(), "%H:%M").strftime("%H:%M")
+    except ValueError:
+        await flow_reply(message, state, ui.ask_custom_end(
+            custom_start or "", _exception_day(data),
+            error="Не получилось распознать время. Используйте формат ЧЧ:ММ",
+        ))
+        return
 
-        data = await state.get_data()
-        date_str = data.get("exception_date")
-        custom_start = data.get("custom_start")
-        custom_end = message.text.strip()
+    if not date_str or not custom_start:
+        await flow_reply(message, state, failure_screen("Данные потерялись, начните заново", _schedule_back()))
+        await state.clear()
+        return
 
-        if not date_str or not custom_start:
-            await message.answer(friendly_error_text("Данные потерялись, начните заново"), parse_mode="HTML")
-            await state.clear()
-            return
-
+    try:
         await api_request(
             "POST",
             f"/admin/schedule-exception/?date={date_str}&is_working=true&custom_start={custom_start}&custom_end={custom_end}",
             api_key=current_api_key.get()
         )
+        day = datetime.strptime(date_str, "%Y-%m-%d").date()
+        await flow_reply(message, state, ui.exception_custom_saved(day, custom_start, custom_end, _today()))
+    except Exception:
+        await flow_reply(message, state, failure_screen("Не получилось сохранить исключение", _schedule_back()))
+    await state.clear()
 
-        date_obj = datetime.strptime(date_str, "%Y-%m-%d")
 
-        text = (
-            "✅ <b>Особое время работы добавлено</b>\n\n"
-            f"📅 {date_obj.strftime('%d.%m.%Y')}\n"
-            f"⏰ {custom_start}–{custom_end}"
-        )
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📋 К списку исключений", callback_data="admin_list_exceptions")],
-            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="admin_back")]
-        ])
-
-        await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
-        await state.clear()
-
-    except ValueError:
-        await message.answer(
-            "❌ Не получилось распознать время. Используйте формат <code>ЧЧ:ММ</code>\n"
-            "Например: <code>16:00</code>",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        await message.answer(friendly_error_text("Не получилось сохранить исключение"), parse_mode="HTML")
-        await state.clear()
+async def _show_exceptions(callback: CallbackQuery) -> None:
+    try:
+        exceptions = await api_request("GET", "/admin/schedule-exceptions/", api_key=current_api_key.get())
+        await show(callback.message, ui.exceptions_list(exceptions, _today()))
+    except Exception:
+        await show(callback.message, failure_screen("Не получилось загрузить исключения", _schedule_back()))
 
 
 @dp.callback_query(F.data == "admin_list_exceptions")
-async def admin_list_exceptions(callback: CallbackQuery):
+async def admin_list_exceptions(callback: CallbackQuery, state: FSMContext):
     """Показать список всех исключений"""
+    await state.clear()
     await callback.answer()
-
-    try:
-        exceptions = await api_request("GET", "/admin/schedule-exceptions/", api_key=current_api_key.get())
-
-        if not exceptions:
-            text = "📋 <b>Исключения в графике</b>\n\nПока ни одного исключения нет — бизнес работает по обычному графику."
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="➕ Добавить", callback_data="admin_add_exception")],
-                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_manage_schedule")]
-            ])
-        else:
-            text = f"📋 <b>Исключения в графике</b> · {len(exceptions)}\n\n"
-
-            keyboard_buttons = []
-
-            for exc in exceptions:
-                date_obj = datetime.strptime(exc["date"], "%Y-%m-%d")
-                date_str = date_obj.strftime("%d.%m.%Y")
-
-                if exc["is_working"]:
-                    status = f"⏰ {exc['custom_start_time']}–{exc['custom_end_time']}"
-                else:
-                    status = "❌ Выходной"
-
-                text += f"📅 {date_str} · {status}\n"
-
-                keyboard_buttons.append([
-                    InlineKeyboardButton(
-                        text=f"🗑 Удалить {date_str}",
-                        callback_data=f"delete_exception_{exc['id']}"
-                    )
-                ])
-
-            keyboard_buttons.append([InlineKeyboardButton(text="➕ Добавить", callback_data="admin_add_exception")])
-            keyboard_buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_manage_schedule")])
-
-            keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
-
-    except Exception as e:
-        await callback.message.edit_text(friendly_error_text("Не получилось загрузить исключения"), reply_markup=back_keyboard("admin_manage_schedule"), parse_mode="HTML")
+    await _show_exceptions(callback)
 
 
 @dp.callback_query(F.data.startswith("delete_exception_"))
 async def delete_exception(callback: CallbackQuery):
     """Удаление исключения"""
-    await callback.answer()
-
     exception_id = int(callback.data.split("_")[2])
 
     try:
         await api_request("DELETE", f"/admin/schedule-exception/{exception_id}", api_key=current_api_key.get())
+    except Exception:
+        await callback.answer("Не получилось удалить", show_alert=True)
+        return
 
-        await callback.answer("✅ Исключение удалено", show_alert=True)
-        await admin_list_exceptions(callback)
-
-    except Exception as e:
-        await callback.answer("❌ Не получилось удалить", show_alert=True)
+    await callback.answer("Исключение удалено")
+    await _show_exceptions(callback)

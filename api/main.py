@@ -1,17 +1,46 @@
+import logging
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy import text
 import uvicorn
 
 from api.errors.custom_exceptions import GatewayAPIError
 from api.routers.router import bot_router
+from bot.db.session import SessionDep
 
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="TG Bot Gateway API",
     version="1.0.0",
 )
 app.include_router(bot_router)
+
+
+@app.get("/health", tags=["Health"])
+async def health_check(session: SessionDep) -> JSONResponse:
+    try:
+        await session.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("health_check_database_failed")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "checks": {"database": "error"},
+            },
+        )
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "ok",
+            "checks": {"database": "ok"},
+        },
+    )
 
 
 def _error_response(
@@ -72,4 +101,4 @@ async def handle_unexpected_error(request: Request, exc: Exception) -> JSONRespo
 
 
 if __name__ == "__main__":
-    uvicorn.run("api.main:app", port=8005, reload=True)
+    uvicorn.run("api.main:app", port=8003, reload=True)

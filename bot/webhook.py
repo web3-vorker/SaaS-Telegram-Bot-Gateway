@@ -4,6 +4,7 @@ from fastapi import FastAPI, Request, HTTPException, Header
 from aiogram.types import Update
 from bot.router import route_update
 from bot.bot_manager import bot_manager
+from bot.utils.api import close_http_client
 from bot.utils.events import poll_events
 from bot.utils.logger import logger
 from bot.db.session import SessionFactory, dispose_engine
@@ -43,6 +44,7 @@ async def shutdown_event():
         except Exception:
             pass
     await bot_manager.close_all()
+    await close_http_client()
     await dispose_engine()
     logger.info("gateway_webhook_shutdown")
 

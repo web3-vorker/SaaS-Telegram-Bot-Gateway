@@ -81,7 +81,6 @@ class TelegramBotRepository:
             api_key_encrypted=encrypt_secret(api_key),
             owner_tg_id=owner_tg_id,
             timezone_offset_hours=timezone_offset_hours,
-            status="active",
             connected_at=datetime.now(timezone.utc),
         )
         self.session.add(bot)
@@ -92,12 +91,48 @@ class TelegramBotRepository:
             raise BotAlreadyRegisteredError() from exc
         except SQLAlchemyError as exc:
             raise GatewayDatabaseError(details="Unable to create bot registry record") from exc
-        
+
         return bot
 
-    async def deactivate_bot(self, bot_token: str) -> TelegramBot:
+
+    async def activate_bot(
+        self,
+        bot_token: str | None,
+        bot_tg_id: int | None,
+    ) -> TelegramBot:
         try:
-            bot = await self.get_by_token(bot_token)
+            bot = None
+
+            if bot_token:
+                bot = await self.get_by_token(bot_token)
+            elif bot_tg_id:
+                bot = await self.get_by_tg_id(bot_tg_id)
+
+            if bot is None:
+                raise BotNotFoundError("A bot with that token doesn't exist")
+
+            if bot.status == "active":
+                return bot
+
+            bot.status = "active"
+            return bot
+        except SQLAlchemyError as exc:
+            raise GatewayDatabaseError(details="Unable to activate bot") from exc
+
+
+    async def deactivate_bot(
+        self,
+        bot_token: str | None,
+        bot_tg_id: int | None,
+    ) -> TelegramBot:
+        try:
+            bot = None
+
+            if bot_token:
+                bot = await self.get_by_token(bot_token)
+            elif bot_tg_id:
+                bot = await self.get_by_tg_id(bot_tg_id)
+
             if bot is None:
                 raise BotNotFoundError("A bot with that token doesn't exist")
 
@@ -110,6 +145,13 @@ class TelegramBotRepository:
             raise GatewayDatabaseError(details="Unable to deactivate bot") from exc
 
 
+    async def delete_bot(
+        self,
+        bot: TelegramBot
+    ) -> None:
+        await self.session.delete(bot)
+
+
     async def mark_runtime_error(self, bot_tg_id: int, error: str) -> TelegramBot | None:
         try:
             result = await self.session.execute(
@@ -118,6 +160,19 @@ class TelegramBotRepository:
             bot = result.scalar_one_or_none()
             if bot is not None:
                 bot.status = "error"
+                bot.last_error = error[:2000]
+            return bot
+        except SQLAlchemyError as exc:
+            raise GatewayDatabaseError(details="Unable to save runtime error") from exc
+
+
+    async def set_runtime_error(self, bot_tg_id: int, error: str) -> TelegramBot | None:
+        try:
+            result = await self.session.execute(
+                select(TelegramBot).where(TelegramBot.bot_tg_id == bot_tg_id)
+            )
+            bot = result.scalar_one_or_none()
+            if bot is not None:
                 bot.last_error = error[:2000]
             return bot
         except SQLAlchemyError as exc:

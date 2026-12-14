@@ -1,9 +1,10 @@
 import asyncio
 import uvicorn
-from aiogram.types import Update
-from .init_bot import dp
+from .router import route_update
 from .bot_manager import bot_manager
+from .utils.api import close_http_client
 from .utils.events import poll_events
+from .widgets.api import ALLOWED_UPDATES
 import bot.handlers.client  # noqa: F401
 import bot.handlers.admin  # noqa: F401
 import bot.handlers.staff  # noqa: F401
@@ -16,9 +17,6 @@ from .runtime_api import app as runtime_app
 async def poll_bot_updates(
     bot,
     bot_token: str,
-    api_key: str,
-    owner_tg_id: int | None,
-    timezone_offset: int | None,
     bot_index: int,
 ):
     """
@@ -32,21 +30,18 @@ async def poll_bot_updates(
         while True:
             try:
                 # Получаем обновления от Telegram (timeout_s чтобы не блокировать)
-                updates = await bot.get_updates(offset=offset, timeout=30)
+                updates = await bot.get_updates(
+                    offset=offset,
+                    timeout=30,
+                    allowed_updates=ALLOWED_UPDATES,
+                )
                 
                 if updates:
                     logger.info("got_updates", bot_index=bot_index, count=len(updates))
                     for update in updates:
                         offset = update.update_id + 1
                         # Передаём каждое обновление в dispatcher с контекстом
-                        await dp.feed_update(
-                            bot,
-                            update,
-                            bot_token=bot_token,
-                            api_key=api_key,
-                            owner_tg_id=owner_tg_id,
-                            timezone_offset=timezone_offset,
-                        )
+                        await route_update(bot_token, update)
                 else:
                     # Если нет обновлений, небольшая задержка чтобы не молотить API
                     await asyncio.sleep(0.1)
@@ -74,9 +69,6 @@ async def main() -> None:
         await poll_bot_updates(
             bot,
             bot_token=bot_info.bot_token,
-            api_key=bot_info.api_key,
-            owner_tg_id=bot_info.owner_tg_id,
-            timezone_offset=bot_info.timezone_offset_hours,
             bot_index=bot_info.bot_tg_id or 0,
         )
 
@@ -94,16 +86,18 @@ async def main() -> None:
     )
     runtime_task = asyncio.create_task(runtime_server.serve())
 
-    if not bot_manager.get_registered_tokens():
-        raise RuntimeError("No bot tokens configured for Gateway")
-
-    logger.info("gateway_starting", bot_count=len(bot_manager.get_registered_tokens()))
+    registered_tokens = bot_manager.get_registered_tokens()
+    logger.info("gateway_starting", bot_count=len(registered_tokens))
 
     # Запускаем polling событий из backend
     event_task = asyncio.create_task(poll_events(bot_manager))
     
     try:
-        await bot_manager.wait_for_polling()
+        if registered_tokens:
+            await bot_manager.wait_for_polling()
+        else:
+            logger.info("gateway_waiting_for_bot_registration")
+            await runtime_task
     except asyncio.CancelledError:
         logger.info("asyncio_gather_cancelled")
     except Exception as e:
@@ -114,6 +108,7 @@ async def main() -> None:
         # Останавливаем все задачи при выходе
         event_task.cancel()
         await bot_manager.close_all()
+        await close_http_client()
         await dispose_engine()
 
 

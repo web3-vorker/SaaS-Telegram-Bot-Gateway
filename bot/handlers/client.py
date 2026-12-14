@@ -1,48 +1,118 @@
 # Клиентские хендлеры - команды для обычных пользователей
+#
+# Здесь только логика (API, состояния FSM). Вся визуальная часть — в bot.ui.
 
-from datetime import datetime, timedelta
+import asyncio
 import calendar
-import html
-from aiogram import F
-from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.fsm.context import FSMContext
+from datetime import date, datetime, timedelta
 
+from aiogram import F
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram_uptodate.schemas import (
-    DialogCalendarCallback,
     DialogCalAct,
+    DialogCalendarCallback,
 )
 
-from bot.handlers.admin import send_admin_panel
-from bot.init_bot import dp
-from bot.keyboards.client import get_client_main_menu, get_back_to_menu_keyboard
-from bot.states import BookingStates
-from bot.utils import api_request, get_client_profile, utc_to_local, format_time
-from bot.utils.api import SubscriptionInactiveError
-from bot.utils.context import current_owner_tg_id
 from bot.config.config import bot_config
+from bot.handlers.admin import send_admin_panel
+from bot.handlers.widgets import (
+    handle_widget_name_entry,
+    handle_widget_phone_entry,
+)
+from bot.init_bot import dp
+from bot.states import BookingStates
+from bot.ui import client as ui
+from bot.ui.core import (
+    MONTHS_NOM,
+    NOOP,
+    WEEKDAYS_SHORT,
+    Appt,
+    Screen,
+    api_error_screen,
+    btn,
+    failure_screen,
+    flow_reply,
+    keyboard,
+    local_now,
+    nav,
+    noop,
+    parse_appt,
+    primary,
+    send,
+    show,
+)
+from bot.utils import api_request, get_client_profile, utc_to_local
+from bot.utils.api import APIRequestError, SubscriptionInactiveError
+from bot.utils.context import current_owner_tg_id
+from bot.utils.phone import phone_from_message
 
-MONTHS_RU = [
-    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
-    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"
-]
+# ───────────────────────── Хелперы ────────────────────────
 
-WEEKDAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-
-# Единый текст приветствия, чтобы не дублировать в 3 местах
-def welcome_text(first_name: str) -> str:
-    return (
-        f"👋 <b>Привет, {first_name}!</b>\n\n"
-        "Здесь можно быстро записаться на услугу "
-        "или посмотреть свои текущие записи."
-    )
+def _today() -> date:
+    return local_now().date()
 
 
-# Человеческая обёртка для технических ошибок API
-def friendly_error_text(prefix: str = "Не получилось выполнить действие") -> str:
-    return (
-        f"❌ <b>{prefix}</b>\n\n"
-        "Похоже, что-то пошло не так. Попробуйте ещё раз через минуту."
+def _menu_only() -> InlineKeyboardMarkup:
+    return ui.menu_only_keyboard()
+
+
+def _ctx(data: dict) -> dict:
+    """Что уже выбрано пользователем — для карточки-резюме на экранах."""
+    return {
+        "service": data.get("service_name"),
+        "price": data.get("service_price"),
+        "duration": data.get("duration_minutes"),
+        "staff": data.get("staff_name"),
+    }
+
+
+def _slot_ctx(data: dict) -> dict:
+    """День и интервал выбранного слота (в локальном времени)."""
+    start = utc_to_local(datetime.fromisoformat(data["start_time"]))
+    end = utc_to_local(datetime.fromisoformat(data["end_time"]))
+    return {
+        "day": start.date(),
+        "slot": f"{start.strftime('%H:%M')}–{end.strftime('%H:%M')}",
+        "today": _today(),
+    }
+
+
+def _bounds(data: dict) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Допустимый диапазон месяцев календаря: (мин, макс) как (год, месяц)."""
+    now = local_now()
+    min_ym = (data.get("min_calendar_year") or now.year, data.get("min_calendar_month") or now.month)
+    if data.get("max_calendar_year") and data.get("max_calendar_month"):
+        max_ym = (data["max_calendar_year"], data["max_calendar_month"])
+    else:
+        max_ym = (now.year + 1, 1) if now.month == 12 else (now.year, now.month + 1)
+    return min_ym, max_ym
+
+
+async def _home_screen(user, *, with_upcoming: bool = True, profile: dict | None = None) -> Screen:
+    """Главное меню. Ближайшая запись — приятный бонус: любые сбои молча пропускаем."""
+    profile = profile or await get_client_profile(user.id, user.first_name, user.username)
+    upcoming: Appt | None = None
+    if with_upcoming:
+        async def fetch() -> Appt | None:
+            client_id = profile["client"]["id"]
+            apts = await api_request("GET", f"/api/v1/clients/{client_id}/appointments/")
+            now = local_now()
+            future = [a for a in (parse_appt(x, utc_to_local) for x in (apts or [])) if a.start >= now]
+            return min(future, key=lambda a: a.start) if future else None
+
+        try:
+            upcoming = await asyncio.wait_for(fetch(), timeout=4)
+        except Exception:
+            upcoming = None
+    return ui.home(
+        user.first_name,
+        upcoming,
+        _today(),
+        business_name=profile.get("business_name"),
     )
 
 
@@ -56,121 +126,188 @@ class ClientDialogCalendar:
     ).pack()
 
     # Month navigation callbacks
-    prev_month_callback = f"prev_month"
-    next_month_callback = f"next_month"
-    cancel_callback = f"cancel"
+    prev_month_callback = "prev_month"
+    next_month_callback = "next_month"
+    cancel_callback = "cancel"
 
     async def start_calendar(
         self,
         available_dates: list = None,
         display_year: int = None,
         display_month: int = None,
+        today: date = None,
+        can_prev: bool = True,
+        can_next: bool = True,
     ) -> InlineKeyboardMarkup:
-        """Creates simplified calendar showing 1 month with navigation"""
+        """Календарь на один месяц: доступные дни выделены, занятые — точкой."""
+        now = local_now()
+        display_year = display_year or now.year
+        display_month = display_month or now.month
+        today = today or now.date()
 
-        if display_year is None:
-            display_year = datetime.now().year
-        if display_month is None:
-            display_month = datetime.now().month
-
-        kb = []
-
-        # Show only current month
-        # Month header with Russian month name (centered)
-        month_header = [
-            InlineKeyboardButton(
-                text=f"📅 {MONTHS_RU[display_month - 1]} {display_year}",
-                callback_data=self.ignore_callback
-            )
+        rows = [
+            # Шапка: ‹  Ноябрь 2026  ›
+            [
+                btn("‹", self.prev_month_callback) if can_prev else noop("·"),
+                btn(f"{MONTHS_NOM[display_month - 1]} {display_year}", self.ignore_callback),
+                btn("›", self.next_month_callback) if can_next else noop("·"),
+            ],
+            # Дни недели
+            [btn(day.capitalize(), self.ignore_callback) for day in WEEKDAYS_SHORT],
         ]
-        kb.append(month_header)
 
-        # Weekday row
-        weekday_row = [
-            InlineKeyboardButton(text=day, callback_data=self.ignore_callback)
-            for day in WEEKDAYS_RU
-        ]
-        kb.append(weekday_row)
-
-        # Days in month
-        month_cal = calendar.monthcalendar(display_year, display_month)
-        for week in month_cal:
-            week_row = []
+        for week in calendar.monthcalendar(display_year, display_month):
+            row = []
             for day in week:
                 if day == 0:
-                    week_row.append(
-                        InlineKeyboardButton(text=" ", callback_data=self.ignore_callback)
-                    )
+                    row.append(btn(" ", self.ignore_callback))
+                    continue
+                date_str = f"{display_year:04d}-{display_month:02d}-{day:02d}"
+                if not available_dates or date_str in available_dates:
+                    is_today = date(display_year, display_month, day) == today
+                    row.append(primary(
+                        f"[{day}]" if is_today else str(day),
+                        SimpleCalendarCallback(
+                            act=DialogCalAct.day, year=display_year, month=display_month, day=day
+                        ).pack(),
+                    ))
                 else:
-                    date_str = f"{display_year:04d}-{display_month:02d}-{day:02d}"
-                    is_available = not available_dates or date_str in available_dates
+                    row.append(btn("·", self.ignore_callback))
+            rows.append(row)
 
-                    if is_available:
-                        week_row.append(
-                            InlineKeyboardButton(
-                                text=str(day),
-                                callback_data=SimpleCalendarCallback(
-                                    act=DialogCalAct.day, year=display_year, month=display_month, day=day
-                                ).pack()
-                            )
-                        )
-                    else:
-                        week_row.append(
-                            InlineKeyboardButton(
-                                text="·",
-                                callback_data=self.ignore_callback
-                            )
-                        )
-            kb.append(week_row)
-
-        # Navigation buttons (Previous and Next month)
-        nav_row = [
-            InlineKeyboardButton(text="◀️", callback_data=self.prev_month_callback),
-            InlineKeyboardButton(text="▶️", callback_data=self.next_month_callback),
-        ]
-        kb.append(nav_row)
-
-        # Back button
-        kb.append([InlineKeyboardButton(text="❌ Отменить запись", callback_data=self.cancel_callback)])
-
-        return InlineKeyboardMarkup(row_width=7, inline_keyboard=kb)
-
-
-class ClientDialogTimeSheet:
-    async def start_timesheet(
-        self,
-        available_times: list = None,
-    ) -> InlineKeyboardMarkup:
-        kb = []
-        row = []
-        for idx, time_str in enumerate(available_times or []):
-            row.append(
-                InlineKeyboardButton(
-                    text=time_str,
-                    callback_data=f"time_slot_{idx}",
-                )
-            )
-            if len(row) == 4:
-                kb.append(row)
-                row = []
-        if row:
-            kb.append(row)
-        # Add cancel button
-        kb.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel_timesheet")])
-        return InlineKeyboardMarkup(row_width=4, inline_keyboard=kb)
+        rows.append(nav(cancel=self.cancel_callback, cancel_label="Отменить запись"))
+        return keyboard(*rows)
 
 
 calendar_picker = ClientDialogCalendar()
-timesheet_picker = ClientDialogTimeSheet()
+
+
+async def _calendar_screen(data: dict, year: int, month: int) -> Screen:
+    min_ym, max_ym = _bounds(data)
+    markup = await calendar_picker.start_calendar(
+        available_dates=data.get("available_dates", []),
+        display_year=year,
+        display_month=month,
+        today=_today(),
+        can_prev=(year, month) > min_ym,
+        can_next=(year, month) < max_ym,
+    )
+    return ui.calendar_screen(markup, **_ctx(data), today=_today())
+
+
+async def _services_screen() -> tuple[Screen, bool]:
+    services = await api_request("GET", "/api/v1/services/")
+    if not services:
+        return ui.no_services(), False
+    return ui.services_list(services), True
+
+
+async def _service_and_staffs(service_id: int) -> tuple[dict | None, list[dict]]:
+    services = await api_request("GET", "/api/v1/services/")
+    if not isinstance(services, list):
+        raise APIRequestError("API_ERROR", "Service list response is not a list")
+    service = next((item for item in services if item.get("id") == service_id), None)
+    if service is None:
+        return None, []
+    if service.get("is_active") is False:
+        return service, []
+    staffs = await api_request("GET", f"/api/v1/services/{service_id}/staffs/")
+    if not isinstance(staffs, list) or any(
+        not isinstance(staff, dict)
+        or type(staff.get("id")) is not int
+        or staff["id"] <= 0
+        for staff in staffs
+    ):
+        raise APIRequestError("API_ERROR", "Staff list response is not a list")
+    staffs = [
+        staff for staff in staffs
+        if staff.get("is_active") is not False and staff.get("inactive_from") is None
+    ]
+    return service, staffs
+
+
+async def _remember_service(state: FSMContext, service: dict, staffs: list[dict]) -> None:
+    await state.update_data(
+        service_id=service["id"],
+        service_record=service,
+        service_name=service["name"],
+        service_price=service["price"],
+        duration_minutes=service["duration_minutes"],
+        staff_names={str(staff["id"]): staff["name"] for staff in staffs},
+        staff_records={str(staff["id"]): staff for staff in staffs},
+    )
+
+
+async def _show_service_detail(
+    callback: CallbackQuery,
+    state: FSMContext,
+    service_id: int,
+    *,
+    back: str = "view_services",
+    booking: bool = False,
+) -> None:
+    service, staffs = await _service_and_staffs(service_id)
+    if service is None:
+        await show(callback.message, ui.service_gone())
+        return
+    await _remember_service(state, service, staffs)
+    if booking and service.get("is_active") is not False:
+        await state.set_state(BookingStates.choosing_staff)
+    elif booking:
+        await state.clear()
+    await show(callback.message, ui.service_detail(service, staffs, back=back))
+
+
+async def _appointments_screen(user) -> Screen:
+    profile = await get_client_profile(user.id, user.first_name, user.username)
+    client_id = profile["client"]["id"]
+    appointments = await api_request("GET", f"/api/v1/clients/{client_id}/appointments/")
+    if not appointments:
+        return ui.no_appointments()
+    parsed = [parse_appt(a, utc_to_local) for a in appointments]
+    return ui.my_appointments(parsed, _today())
+
+
+async def _show_staffs(callback: CallbackQuery, state: FSMContext) -> None:
+    """Показать выбор мастера для услуги, уже сохранённой в состоянии."""
+    data = await state.get_data()
+    service_id = data.get("service_id")
+    if not service_id:
+        await show(callback.message, failure_screen("Не выбрана услуга, начните заново", _menu_only()))
+        await state.clear()
+        return
+    service, staffs = await _service_and_staffs(service_id)
+    if service is None:
+        await show(callback.message, ui.service_gone())
+        await state.clear()
+        return
+    await _remember_service(state, service, staffs)
+
+    if not staffs:
+        await show(callback.message, ui.no_staff())
+        return
+
+    await show(callback.message, ui.booking_staff_list(service, staffs))
+    await state.set_state(BookingStates.choosing_staff)
+
+
+# ───────────────────────── Команды и меню ─────────────────
+
+@dp.callback_query(F.data == NOOP)
+async def callback_noop(callback: CallbackQuery):
+    """Неактивные кнопки (заголовки, разделители, номер страницы)."""
+    await callback.answer()
 
 
 @dp.message(Command("start"))
-async def cmd_start(message: Message):
+async def cmd_start(message: Message, state: FSMContext):
     """Обработчик команды /start"""
     from bot.utils.logger import logger
     logger.info("cmd_start_handler_called",
                user_id=message.from_user.id,
                username=message.from_user.username)
+
+    await state.clear()
 
     # Проверяем, является ли пользователь владельцем по TG ID
     owner_tg_id = current_owner_tg_id.get() or getattr(bot_config, "owner_tg_id", None)
@@ -189,125 +326,19 @@ async def cmd_start(message: Message):
 
     # Для обычных клиентов
     try:
-        client_data = await get_client_profile(message.from_user.id, message.from_user.first_name)
-
-        await message.answer(
-            welcome_text(message.from_user.first_name),
-            reply_markup=get_client_main_menu(),
-            parse_mode="HTML"
+        profile = await get_client_profile(
+            message.from_user.id,
+            message.from_user.first_name,
+            message.from_user.username,
         )
     except SubscriptionInactiveError:
-        await message.answer(
-            "😔 <b>Сервис временно недоступен</b>\n\n"
-            "Попробуйте обратиться чуть позже.",
-            parse_mode="HTML"
-        )
+        await send(message, ui.service_unavailable())
+        return
+    except APIRequestError as exc:
+        await send(message, api_error_screen(exc, "Не получилось загрузить меню", _menu_only()))
         return
 
-
-@dp.callback_query(F.data == "book_service")
-async def callback_book_service(callback: CallbackQuery, state: FSMContext):
-    """Начало процесса записи через callback"""
-    await callback.answer()
-    try:
-        # Получаем список услуг
-        services = await api_request("GET", "/api/v1/services/")
-
-        if not services:
-            await callback.message.edit_text(
-                "🤷 <b>Пока нет доступных услуг</b>\n\n"
-                "Загляните чуть позже.",
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
-            return
-
-        # Создаем клавиатуру с услугами
-        buttons = []
-        for service in services:
-            buttons.append([InlineKeyboardButton(
-                text=f"{service['name']} · {service['price']}₽ · {service['duration_minutes']} мин",
-                callback_data=f"service_{service['id']}"
-            )])
-
-        # Добавляем кнопку отмены
-        buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")])
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await callback.message.edit_text(
-            "📝 <b>Запись на услугу · Шаг 1 из 4</b>\n\n"
-            "Выберите услугу, на которую хотите записаться:",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
-        await state.set_state(BookingStates.choosing_service)
-    except SubscriptionInactiveError:
-        await callback.message.edit_text(
-            "😔 <b>Сервис временно недоступен</b>\n\nПопробуйте обратиться чуть позже.",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного и попробуйте снова.")
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить услуги"), parse_mode="HTML")
-
-
-@dp.callback_query(F.data == "my_appointments")
-async def callback_my_appointments(callback: CallbackQuery):
-    """Показать записи клиента через callback"""
-    await callback.answer()
-    try:
-        client_data = await get_client_profile(callback.from_user.id, callback.from_user.first_name)
-        client_id = client_data["client"]["id"]
-
-        appointments = await api_request("GET", f"/api/v1/clients/{client_id}/appointments/")
-
-        if not appointments:
-            await callback.message.edit_text(
-                "🗒 <b>У вас пока нет записей</b>\n\n"
-                "Когда запишетесь на услугу, она появится здесь.",
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
-            return
-
-        # Формируем сообщение со списком записей
-        text = "📋 <b>Ваши записи</b>\n\n"
-        buttons = []
-
-        for appointment in appointments:
-            start_time = datetime.fromisoformat(appointment["start_time"])
-            start_time_local = utc_to_local(start_time)
-            date_str = start_time_local.strftime("%d.%m.%Y")
-            time_str = start_time_local.strftime("%H:%M")
-
-            text += (
-                f"📅 <b>{date_str} в {time_str}</b>\n"
-                f"✂️ {appointment['service']['name']}\n"
-                f"👤 Мастер: {appointment['staff']['name']}\n"
-                f"💰 {appointment['service']['price']}₽\n\n"
-            )
-
-            buttons.append([InlineKeyboardButton(
-                text=f"❌ Отменить запись {date_str} в {time_str}",
-                callback_data=f"cancel_appointment_{appointment['id']}"
-            )])
-
-        buttons.append([InlineKeyboardButton(text="◀️ Главное меню", callback_data="back_to_main")])
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
-    except SubscriptionInactiveError:
-        await callback.message.edit_text(
-            "😔 <b>Сервис временно недоступен</b>\n\nПопробуйте обратиться чуть позже.",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного.")
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось загрузить записи"), parse_mode="HTML")
+    await send(message, await _home_screen(message.from_user, profile=profile))
 
 
 @dp.callback_query(F.data == "back_to_main")
@@ -315,227 +346,296 @@ async def callback_back_to_main(callback: CallbackQuery, state: FSMContext):
     """Вернуться в главное меню"""
     await state.clear()
     await callback.answer()
+    try:
+        await show(callback.message, await _home_screen(callback.from_user))
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить меню", _menu_only()))
 
-    await callback.message.edit_text(
-        welcome_text(callback.from_user.first_name),
-        reply_markup=get_client_main_menu(),
-        parse_mode="HTML"
+
+@dp.callback_query(F.data == "business_about")
+async def callback_business_about(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        profile = await get_client_profile(
+            callback.from_user.id,
+            callback.from_user.first_name,
+            callback.from_user.username,
+        )
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить информацию о бизнесе", _menu_only()))
+        return
+    await show(
+        callback.message,
+        ui.about_business(profile.get("business_name"), profile.get("business_bio")),
     )
+
+
+@dp.callback_query(F.data == "cancel")
+async def callback_cancel(callback: CallbackQuery, state: FSMContext):
+    """Отмена действия и возврат в главное меню (в т.ч. отмена из календаря)"""
+    await state.clear()
+    await callback.answer("Отменено")
+    try:
+        await show(callback.message, await _home_screen(callback.from_user, with_upcoming=False))
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить меню", _menu_only()))
+
+
+@dp.callback_query(F.data == "view_services")
+async def callback_view_services(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.clear()
+    try:
+        screen, _ = await _services_screen()
+        await show(callback.message, screen)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить услуги", _menu_only()))
+
+
+@dp.callback_query(F.data.regexp(r"^catalog_service:\d+$"))
+async def callback_catalog_service(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        service_id = int(callback.data.split(":")[1])
+        await _show_service_detail(callback, state, service_id)
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить услугу", _menu_only()))
+
+
+@dp.callback_query(F.data.regexp(r"^preview_staff:\d+:\d+$"))
+async def callback_preview_staff(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        _, raw_service_id, raw_staff_id = callback.data.split(":")
+        service_id, staff_id = int(raw_service_id), int(raw_staff_id)
+        service, staffs = await _service_and_staffs(service_id)
+        staff = next((item for item in staffs if item.get("id") == staff_id), None)
+        if service is None or staff is None:
+            await show(callback.message, ui.service_gone())
+            return
+        await show(
+            callback.message,
+            ui.staff_detail(service, staff, back=f"catalog_service:{service_id}"),
+        )
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить данные мастера", _menu_only()))
+
+
+@dp.callback_query(F.data.regexp(r"^choose_booking_staff:\d+$"))
+async def callback_choose_booking_staff(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        service_id = int(callback.data.split(":")[1])
+        service, staffs = await _service_and_staffs(service_id)
+        if service is None:
+            await show(callback.message, ui.service_gone())
+            return
+        if not staffs:
+            await show(callback.message, ui.no_staff())
+            return
+        await _remember_service(state, service, staffs)
+        await state.set_state(BookingStates.choosing_staff)
+        await show(callback.message, ui.booking_staff_list(service, staffs))
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить мастеров", _menu_only()))
+
+
+@dp.callback_query(F.data.regexp(r"^rebook_service:\d+$"))
+async def callback_rebook_service(callback: CallbackQuery, state: FSMContext):
+    """Restart a cancelled appointment directly at choosing an available staff member."""
+    await callback.answer()
+    try:
+        service_id = int(callback.data.split(":")[1])
+        await state.clear()
+        service, staffs = await _service_and_staffs(service_id)
+        if service is None:
+            await show(callback.message, ui.service_gone())
+            return
+        if service.get("is_active") is False:
+            await show(callback.message, ui.service_detail(service, [], back="view_services"))
+            return
+        if not staffs:
+            await show(callback.message, ui.no_staff())
+            return
+        await _remember_service(state, service, staffs)
+        await state.set_state(BookingStates.choosing_staff)
+        await show(callback.message, ui.booking_staff_list(service, staffs))
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить мастеров", _menu_only()))
+
+
+# ───────────────────────── Запись: шаг 1 — услуга ─────────
+
+@dp.callback_query(F.data == "book_service")
+async def callback_book_service(callback: CallbackQuery, state: FSMContext):
+    """Начало процесса записи через callback"""
+    await callback.answer()
+    try:
+        await state.clear()
+        screen, _ = await _services_screen()
+        await show(callback.message, screen)
+    except SubscriptionInactiveError:
+        await show(callback.message, ui.service_unavailable())
+    except (APIRequestError, TelegramAPIError, OSError, ValueError) as e:
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить услуги", _menu_only()))
 
 
 @dp.message(Command("book"))
 async def cmd_book(message: Message, state: FSMContext):
     """Начало процесса записи"""
     try:
-        # Получаем список услуг
-        services = await api_request("GET", "/api/v1/services/")
-
-        if not services:
-            await message.answer(
-                "🤷 <b>Пока нет доступных услуг</b>\n\nЗагляните чуть позже.",
-                parse_mode="HTML"
-            )
-            return
-
-        # Создаем клавиатуру с услугами
-        buttons = []
-        for service in services:
-            buttons.append([InlineKeyboardButton(
-                text=f"✂️ {service['name']} · {service['price']}₽ · {service['duration_minutes']} мин",
-                callback_data=f"service_{service['id']}"
-            )])
-
-        # Добавляем кнопку отмены
-        buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")])
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await message.answer(
-            "📝 <b>Запись на услугу · Шаг 1 из 4</b>\n\nВыберите услугу, на которую хотите записаться:",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
-        await state.set_state(BookingStates.choosing_service)
+        await state.clear()
+        screen, _ = await _services_screen()
+        await send(message, screen)
     except SubscriptionInactiveError:
-        await message.answer(
-            "😔 <b>Сервис временно недоступен</b>\n\nПопробуйте обратиться чуть позже.",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await message.answer("⏳ Слишком много запросов. Подождите немного и попробуйте снова.")
-        else:
-            await message.answer(friendly_error_text("Не получилось загрузить услуги"), parse_mode="HTML")
+        await send(message, ui.service_unavailable())
+    except (APIRequestError, TelegramAPIError, OSError, ValueError) as e:
+        await send(message, api_error_screen(e, "Не получилось загрузить услуги", _menu_only()))
 
 
-@dp.callback_query(F.data == "cancel")
-async def callback_cancel(callback: CallbackQuery, state: FSMContext):
-    """Отмена действия и возврат в главное меню (в т.ч. отмена из календаря)"""
-    current_state = await state.get_state()
-    await state.clear()
-    await callback.answer("Отменено")
-
-    text = welcome_text(callback.from_user.first_name)
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=get_client_main_menu(),
-        parse_mode="HTML"
-    )
-
+# ───────────────────────── Запись: шаг 2 — мастер ─────────
 
 @dp.callback_query(F.data.startswith("service_"))
 async def process_service_selection(callback: CallbackQuery, state: FSMContext):
-    """Обработка выбора услуги"""
+    """Показать карточку услуги при выборе услуги для записи."""
+    await callback.answer()
     try:
         service_id = int(callback.data.split("_")[1])
-
-        # Получаем услугу, чтобы сохранить длительность
-        services = await api_request("GET", "/api/v1/services/")
-        service = next((s for s in services if s["id"] == service_id), None)
-        if not service:
-            await callback.message.edit_text(
-                friendly_error_text("Эта услуга больше недоступна"),
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
-            return
-
-        duration_minutes = service["duration_minutes"]
-        await state.update_data(
-            service_id=service_id,
-            duration_minutes=duration_minutes,
-            service_name=service["name"],
-            service_price=service["price"],
-        )
-
-        # Получаем список мастеров ДЛЯ ЭТОЙ УСЛУГИ
-        staffs = await api_request("GET", f"/api/v1/services/{service_id}/staffs/")
-
-        if not staffs:
-            await callback.message.edit_text(
-                "🤷 <b>Пока нет мастеров для этой услуги</b>\n\n"
-                "Попробуйте выбрать другую услугу.",
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
-            await state.clear()
-            return
-
-        # Создаем клавиатуру с мастерами
-        buttons = []
-        for staff in staffs:
-            buttons.append([InlineKeyboardButton(
-                text=f"👤 {staff['name']} · {staff['role']}",
-                callback_data=f"staff_{staff['id']}"
-            )])
-
-        # Добавляем кнопку отмены
-        buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")])
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await callback.message.edit_text(
-            f"📝 <b>Запись на услугу · Шаг 2 из 4</b>\n\n"
-            f"✅ Услуга: {service['name']}\n\n"
-            f"Теперь выберите мастера:",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
-        await state.set_state(BookingStates.choosing_staff)
+        await _show_service_detail(callback, state, service_id, back="book_service", booking=True)
     except SubscriptionInactiveError:
-        await callback.message.edit_text(
-            "😔 <b>Сервис временно недоступен</b>\n\nПопробуйте обратиться чуть позже.",
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.service_unavailable())
         await state.clear()
+    except Exception as e:
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить мастеров", _menu_only()))
 
 
-@dp.callback_query(F.data.startswith("staff_"))
+@dp.callback_query(F.data == "back_to_staff")
+async def handle_back_to_staff(callback: CallbackQuery, state: FSMContext):
+    """Вернуться к выбору мастера"""
+    await callback.answer()
+    try:
+        await _show_staffs(callback, state)
+    except SubscriptionInactiveError:
+        await show(callback.message, ui.service_unavailable())
+        await state.clear()
+    except Exception as e:
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить мастеров", _menu_only()))
+
+
+# ───────────────────────── Запись: шаг 3 — день ───────────
+
+@dp.callback_query(F.data.regexp(r"^staff_\d+$"))
 async def process_staff_selection(callback: CallbackQuery, state: FSMContext):
-    """Обработка выбора сотрудника - показываем дни со свободными слотами"""
-    staff_id = int(callback.data.split("_")[1])
-
-    data = await state.get_data()
-    staffs_cache = data.get("staffs_cache")
-    await state.update_data(staff_id=staff_id, date_page=0)
-
-    # Получаем service_id из состояния
+    """Показать карточку мастера, выбранного в процессе записи."""
+    await callback.answer()
     data = await state.get_data()
     service_id = data.get("service_id")
+    try:
+        staff_id = int(callback.data.split("_")[1])
+    except (ValueError, IndexError):
+        await show(callback.message, failure_screen("Не получилось определить мастера", _menu_only()))
+        return
     if not service_id:
-        await callback.message.edit_text(
-            friendly_error_text("Не выбрана услуга, начните заново"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Не выбрана услуга, начните заново", _menu_only()))
         await state.clear()
         return
-
     try:
-        # Получаем дни со свободными слотами, передавая service_id
+        service, staffs = await _service_and_staffs(service_id)
+        staff = next((item for item in staffs if item.get("id") == staff_id), None)
+        if service is None:
+            await show(callback.message, ui.service_gone())
+            await state.clear()
+            return
+        if not staff:
+            await _remember_service(state, service, staffs)
+            await show(callback.message, ui.no_staff())
+            return
+        await _remember_service(state, service, staffs)
+        await state.update_data(staff_id=staff_id, staff_name=staff.get("name", ""))
+        await show(
+            callback.message,
+            ui.staff_detail(service, staff, back=f"catalog_service:{service_id}"),
+        )
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить данные мастера", _menu_only()))
+
+
+@dp.callback_query(F.data.regexp(r"^book_staff:\d+:\d+$"))
+async def callback_book_staff(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        _, raw_service_id, raw_staff_id = callback.data.split(":")
+        service_id, staff_id = int(raw_service_id), int(raw_staff_id)
+        service, staffs = await _service_and_staffs(service_id)
+        staff = next((item for item in staffs if item.get("id") == staff_id), None)
+        if service is None or staff is None:
+            await show(callback.message, ui.service_gone())
+            return
+        await _remember_service(state, service, staffs)
+        await state.update_data(booking_flow=True)
+        await _start_booking_for_staff(callback, state, service, staff)
+    except SubscriptionInactiveError:
+        await show(callback.message, ui.service_unavailable())
+        await state.clear()
+    except APIRequestError as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить свободные дни", _menu_only()))
+
+
+async def _start_booking_for_staff(
+    callback: CallbackQuery,
+    state: FSMContext,
+    service: dict,
+    staff: dict,
+) -> None:
+    service_id = service["id"]
+    staff_id = staff["id"]
+    await state.update_data(
+        service_id=service_id,
+        staff_id=staff_id,
+        staff_name=staff.get("name", ""),
+        booking_flow=True,
+        date_page=0,
+    )
+    try:
         free_days = await api_request(
             "GET",
             f"/api/v1/staffs/{staff_id}/free-days/",
-            params={"service_id": service_id}
+            params={"service_id": service_id},
         )
     except SubscriptionInactiveError:
-        await callback.message.edit_text(
-            "😔 <b>Сервис временно недоступен</b>\n\nПопробуйте обратиться чуть позже.",
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.service_unavailable())
         await state.clear()
         return
-    except Exception as e:
-        await callback.message.edit_text(
-            friendly_error_text("Не получилось загрузить свободные дни"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
+    except APIRequestError as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось загрузить свободные дни", _menu_only()))
         await state.clear()
         return
 
-    # Проверяем на ошибку
     if isinstance(free_days, dict) and "detail" in free_days:
-        await callback.message.edit_text(
-            friendly_error_text("Не получилось загрузить свободные дни"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Не получилось загрузить свободные дни", _menu_only()))
         await state.clear()
         return
-
-    # API может вернуть словарь вместо списка
     if isinstance(free_days, dict):
         free_days = free_days.get("days", []) or list(free_days.values())
-
     if not free_days or not isinstance(free_days, list):
-        await callback.message.edit_text(
-            "📭 <b>Нет свободных слотов</b>\n\n"
-            "У этого мастера нет свободного времени на ближайший месяц. "
-            "Попробуйте выбрать другого мастера.",
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
-        await state.clear()
+        state_data = await state.get_data()
+        if state_data.get("reschedule_appointment_id"):
+            await state.clear()
+            await show(callback.message, failure_screen(
+                "У текущего мастера пока нет свободных дней для переноса.",
+                keyboard([primary("Мои записи", "my_appointments")]),
+            ))
+            return
+        await show(callback.message, ui.no_free_days())
         return
 
-    available_dates = []
-    for day in free_days:
-        if isinstance(day, dict):
-            date_value = day.get("date")
-        else:
-            date_value = str(day)
-        if date_value:
-            available_dates.append(date_value)
-
-    # Сохраняем нормализованные доступные даты и навигационное состояние
-    now = datetime.now()
-    if now.month == 12:
-        max_month = 1
-        max_year = now.year + 1
-    else:
-        max_month = now.month + 1
-        max_year = now.year
-
+    available_dates = [
+        date_value
+        for day in free_days
+        if (date_value := day.get("date") if isinstance(day, dict) else str(day))
+    ]
+    now = local_now()
+    max_month, max_year = (1, now.year + 1) if now.month == 12 else (now.month + 1, now.year)
     await state.update_data(
         available_dates=available_dates,
         calendar_month=now.month,
@@ -545,24 +645,8 @@ async def process_staff_selection(callback: CallbackQuery, state: FSMContext):
         max_calendar_month=max_month,
         max_calendar_year=max_year,
     )
-
-    keyboard = await calendar_picker.start_calendar(
-        available_dates=available_dates,
-        display_year=now.year,
-        display_month=now.month,
-    )
-
     data = await state.get_data()
-    service_name = data.get("service_name", "")
-
-    await callback.message.edit_text(
-        f"📝 <b>Запись на услугу · Шаг 3 из 4</b>\n\n"
-        f"✅ Услуга: {service_name}\n\n"
-        f"Выберите день для записи.\n"
-        f"Серым отмечены дни без свободных мест.",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
+    await show(callback.message, await _calendar_screen(data, now.year, now.month))
     await state.set_state(BookingStates.choosing_date)
 
 
@@ -570,34 +654,25 @@ async def process_staff_selection(callback: CallbackQuery, state: FSMContext):
 async def handle_prev_month(callback: CallbackQuery, state: FSMContext):
     """Handle previous month navigation"""
     data = await state.get_data()
-    current_month = data.get("calendar_month", datetime.now().month)
-    current_year = data.get("calendar_year", datetime.now().year)
-    min_month = data.get("min_calendar_month", datetime.now().month)
-    min_year = data.get("min_calendar_year", datetime.now().year)
-    available_dates = data.get("available_dates", [])
+    now = local_now()
+    current_month = data.get("calendar_month", now.month)
+    current_year = data.get("calendar_year", now.year)
+    min_ym, _ = _bounds(data)
 
     # Move to previous month
     if current_month == 1:
-        current_month = 12
-        current_year -= 1
+        current_month, current_year = 12, current_year - 1
     else:
         current_month -= 1
 
     # Prevent going before minimum month
-    nav_date = datetime(current_year, current_month, 1)
-    min_date = datetime(min_year, min_month, 1)
-    if nav_date < min_date:
+    if (current_year, current_month) < min_ym:
         await callback.answer("Нельзя выбирать даты раньше этого месяца")
         return
 
     await state.update_data(calendar_month=current_month, calendar_year=current_year)
-
-    keyboard = await calendar_picker.start_calendar(
-        available_dates=available_dates,
-        display_year=current_year,
-        display_month=current_month,
-    )
-    await callback.message.edit_reply_markup(reply_markup=keyboard)
+    screen = await _calendar_screen(data, current_year, current_month)
+    await callback.message.edit_reply_markup(reply_markup=screen.markup)
     await callback.answer()
 
 
@@ -605,45 +680,29 @@ async def handle_prev_month(callback: CallbackQuery, state: FSMContext):
 async def handle_next_month(callback: CallbackQuery, state: FSMContext):
     """Handle next month navigation"""
     data = await state.get_data()
-    current_month = data.get("calendar_month", datetime.now().month)
-    current_year = data.get("calendar_year", datetime.now().year)
-    min_month = data.get("min_calendar_month", datetime.now().month)
-    min_year = data.get("min_calendar_year", datetime.now().year)
-    max_month = data.get("max_calendar_month")
-    max_year = data.get("max_calendar_year")
-    available_dates = data.get("available_dates", [])
-
-    if max_month is None or max_year is None:
-        now = datetime.now()
-        max_year = now.year
-        max_month = now.month + 1 if now.month < 12 else 1
-        if max_month == 1:
-            max_year += 1
+    now = local_now()
+    current_month = data.get("calendar_month", now.month)
+    current_year = data.get("calendar_year", now.year)
+    _, max_ym = _bounds(data)
 
     # Move to next month
     if current_month == 12:
-        current_month = 1
-        current_year += 1
+        current_month, current_year = 1, current_year + 1
     else:
         current_month += 1
 
     # Limit navigation to current month + 1 month ahead
-    nav_date = datetime(current_year, current_month, 1)
-    max_date = datetime(max_year, max_month, 1)
-    if nav_date > max_date:
+    if (current_year, current_month) > max_ym:
         await callback.answer("Запись возможна только на 1 месяц вперёд")
         return
 
     await state.update_data(calendar_month=current_month, calendar_year=current_year)
-
-    keyboard = await calendar_picker.start_calendar(
-        available_dates=available_dates,
-        display_year=current_year,
-        display_month=current_month,
-    )
-    await callback.message.edit_reply_markup(reply_markup=keyboard)
+    screen = await _calendar_screen(data, current_year, current_month)
+    await callback.message.edit_reply_markup(reply_markup=screen.markup)
     await callback.answer()
 
+
+# ───────────────────────── Запись: шаг 4 — время ──────────
 
 @dp.callback_query(SimpleCalendarCallback.filter())
 async def process_calendar_selection(callback: CallbackQuery, callback_data: SimpleCalendarCallback, state: FSMContext):
@@ -653,23 +712,20 @@ async def process_calendar_selection(callback: CallbackQuery, callback_data: Sim
         return
 
     if callback_data.act == DialogCalAct.day:
-        selected_date = datetime(
+        await callback.answer()
+        selected = datetime(
             int(callback_data.year),
             int(callback_data.month),
             int(callback_data.day),
-        ).strftime("%Y-%m-%d")
+        )
+        selected_date = selected.strftime("%Y-%m-%d")
         await state.update_data(date=selected_date)
 
         data = await state.get_data()
         staff_id = data.get("staff_id")
         service_id = data.get("service_id")
-        service_name = data.get("service_name", "")
         if not service_id or not staff_id:
-            await callback.message.edit_text(
-                friendly_error_text("Не выбрана услуга или мастер, начните заново"),
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
+            await show(callback.message, failure_screen("Не выбрана услуга или мастер, начните заново", _menu_only()))
             await state.clear()
             return
 
@@ -679,38 +735,23 @@ async def process_calendar_selection(callback: CallbackQuery, callback_data: Sim
                 f"/api/v1/staffs/{staff_id}/free-slots/",
                 params={"date": selected_date, "service_id": service_id},
             )
-        except Exception as e:
-            await callback.message.edit_text(
-                friendly_error_text("Не получилось загрузить свободное время"),
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
+        except Exception:
+            await show(callback.message, failure_screen("Не получилось загрузить свободное время", _menu_only()))
             await state.clear()
             return
 
         if not free_slots:
-            await callback.message.edit_text(
-                "📭 <b>На эту дату нет свободных мест</b>\n\n"
-                "Попробуйте выбрать другой день.",
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
-            await state.clear()
+            await show(callback.message, ui.no_slots_for_day())
             return
 
         if isinstance(free_slots, dict) and "detail" in free_slots:
-            await callback.message.edit_text(
-                friendly_error_text("Не получилось загрузить свободное время"),
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
+            await show(callback.message, failure_screen("Не получилось загрузить свободное время", _menu_only()))
             await state.clear()
             return
 
         times = []
         time_values = []  # Store ISO datetime values
         for slot in free_slots:
-            slot_value = None
             if isinstance(slot, dict):
                 if slot.get("status") == "busy":
                     continue
@@ -721,68 +762,40 @@ async def process_calendar_selection(callback: CallbackQuery, callback_data: Sim
             if not slot_value:
                 continue
 
-            dt = None
             try:
                 dt = datetime.fromisoformat(str(slot_value))
             except Exception:
                 continue
 
-            local_dt = utc_to_local(dt)
-            times.append(local_dt.strftime("%H:%M"))
+            times.append(utc_to_local(dt).strftime("%H:%M"))
             time_values.append(str(slot_value))  # Store original ISO value
 
         if not times:
-            await callback.message.edit_text(
-                "📭 <b>На эту дату нет свободных мест</b>\n\nПопробуйте выбрать другой день.",
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
-            await state.clear()
+            await show(callback.message, ui.no_slots_for_day())
             return
 
         await state.update_data(available_times=times, available_slots=time_values)
-        keyboard = await timesheet_picker.start_timesheet(available_times=times)
-
-        date_obj = datetime.strptime(selected_date, "%Y-%m-%d")
-        date_human = date_obj.strftime("%d.%m.%Y")
-
-        await callback.message.edit_text(
-            f"📝 <b>Запись на услугу · Шаг 4 из 4</b>\n\n"
-            f"✅ Услуга: {service_name}\n"
-            f"✅ Дата: {date_human}\n\n"
-            f"Выберите удобное время:",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.slots_screen(
+            times, **_ctx(data), day=selected.date(), today=_today(),
+        ))
         await state.set_state(BookingStates.choosing_time)
         return
 
 
 @dp.callback_query(F.data == "cancel_timesheet")
 async def handle_timesheet_cancel(callback: CallbackQuery, state: FSMContext):
-    """Handle timesheet cancel - go back to calendar"""
+    """Назад к календарю (из выбора времени)"""
     data = await state.get_data()
-    available_dates = data.get("available_dates", [])
-    display_year = data.get("calendar_year", datetime.now().year)
-    display_month = data.get("calendar_month", datetime.now().month)
-    service_name = data.get("service_name", "")
+    now = local_now()
+    year = data.get("calendar_year", now.year)
+    month = data.get("calendar_month", now.month)
 
-    keyboard = await calendar_picker.start_calendar(
-        available_dates=available_dates,
-        display_year=display_year,
-        display_month=display_month,
-    )
-    await callback.message.edit_text(
-        f"📝 <b>Запись на услугу · Шаг 3 из 4</b>\n\n"
-        f"✅ Услуга: {service_name}\n\n"
-        f"Выберите день для записи.\n"
-        f"Серым отмечены дни без свободных мест.",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
+    await show(callback.message, await _calendar_screen(data, year, month))
     await state.set_state(BookingStates.choosing_date)
     await callback.answer()
 
+
+# ───────────────────────── Запись: шаг 5 — контакты ───────
 
 @dp.callback_query(F.data.startswith("time_slot_"))
 async def process_timesheet_selection(callback: CallbackQuery, state: FSMContext):
@@ -792,26 +805,16 @@ async def process_timesheet_selection(callback: CallbackQuery, state: FSMContext
     try:
         slot_idx = int(callback.data.split("_")[2])
     except (ValueError, IndexError):
-        await callback.message.edit_text(
-            friendly_error_text("Не получилось определить выбранное время"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, failure_screen("Не получилось определить выбранное время", _menu_only()))
         await state.clear()
         return
 
     data = await state.get_data()
-    available_times = data.get("available_times", [])
     available_slots = data.get("available_slots", [])
     duration_minutes = data.get("duration_minutes", 60)
-    service_name = data.get("service_name", "")
 
-    if slot_idx >= len(available_slots):
-        await callback.message.edit_text(
-            friendly_error_text("Это время больше недоступно"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
+    if slot_idx < 0 or slot_idx >= len(available_slots):
+        await show(callback.message, failure_screen("Это время больше недоступно", _menu_only()))
         await state.clear()
         return
 
@@ -819,12 +822,8 @@ async def process_timesheet_selection(callback: CallbackQuery, state: FSMContext
 
     try:
         start_time = datetime.fromisoformat(str(start_time_str))
-    except Exception as e:
-        await callback.message.edit_text(
-            friendly_error_text("Не получилось обработать выбранное время"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
+    except Exception:
+        await show(callback.message, failure_screen("Не получилось обработать выбранное время", _menu_only()))
         await state.clear()
         return
 
@@ -833,66 +832,370 @@ async def process_timesheet_selection(callback: CallbackQuery, state: FSMContext
     await state.update_data(
         start_time=start_time.isoformat(),
         end_time=end_time.isoformat(),
+        ui_msg_id=callback.message.message_id,  # экран, который будем обновлять при вводе текста
     )
 
-    await callback.message.edit_text(
-        f"✏️ <b>Остался последний шаг</b>\n\n"
-        f"Как вас записать? Введите ваше имя:",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")]]
-        ),
-        parse_mode="HTML"
-    )
+    data = await state.get_data()
+    appointment_id = data.get("reschedule_appointment_id")
+    if appointment_id is not None:
+        try:
+            result = await api_request(
+                "POST",
+                f"/api/v1/appointments/{appointment_id}/reschedule/",
+                {
+                    "client_tg_id": callback.from_user.id,
+                    "expected_start_time": data["expected_start_time"],
+                    "start_time": start_time.isoformat(),
+                },
+            )
+            if not isinstance(result, dict) or result.get("appointment_id") != appointment_id:
+                raise APIRequestError("API_ERROR", "Appointment reschedule response is invalid")
+        except APIRequestError as exc:
+            if exc.status == 409:
+                try:
+                    profile = await get_client_profile(
+                        callback.from_user.id,
+                        callback.from_user.first_name,
+                        callback.from_user.username,
+                    )
+                    client_id = profile["client"]["id"]
+                    appointments = await api_request(
+                        "GET",
+                        f"/api/v1/clients/{client_id}/appointments/",
+                    )
+                    current_appointment = next(
+                        (
+                            item for item in appointments or []
+                            if isinstance(item, dict)
+                            and item.get("id") == appointment_id
+                            and item.get("client_tg_id") == callback.from_user.id
+                        ),
+                        None,
+                    )
+                    if (
+                        current_appointment is None
+                        or current_appointment.get("service_id") != data["service_id"]
+                        or current_appointment.get("staff_id") != data["staff_id"]
+                    ):
+                        await state.clear()
+                        await show(callback.message, failure_screen(
+                            "Запись уже изменилась или отменена. Обновите список записей.",
+                            keyboard([primary("Мои записи", "my_appointments")]),
+                        ))
+                        return
+                    await state.update_data(
+                        expected_start_time=current_appointment["start_time"],
+                    )
+                    free_slots = await api_request(
+                        "GET",
+                        f"/api/v1/staffs/{data['staff_id']}/free-slots/",
+                        params={"date": data["date"], "service_id": data["service_id"]},
+                    )
+                    refreshed_times = []
+                    refreshed_slots = []
+                    for slot in free_slots if isinstance(free_slots, list) else []:
+                        if isinstance(slot, dict):
+                            if slot.get("status") == "busy":
+                                continue
+                            slot_value = slot.get("start_time") or slot.get("time") or slot.get("slot")
+                        else:
+                            slot_value = slot
+                        if slot_value:
+                            try:
+                                slot_time = datetime.fromisoformat(str(slot_value))
+                            except ValueError:
+                                continue
+                            refreshed_times.append(utc_to_local(slot_time).strftime("%H:%M"))
+                            refreshed_slots.append(str(slot_value))
+                    if not refreshed_slots:
+                        await state.set_state(BookingStates.choosing_date)
+                        await show(callback.message, ui.no_slots_for_day())
+                        return
+                    await state.update_data(
+                        available_times=refreshed_times,
+                        available_slots=refreshed_slots,
+                    )
+                    await state.set_state(BookingStates.choosing_time)
+                    await show(callback.message, ui.slots_screen(
+                        refreshed_times,
+                        **_ctx(data),
+                        day=date.fromisoformat(data["date"]),
+                        today=_today(),
+                    ))
+                    return
+                except (APIRequestError, SubscriptionInactiveError, KeyError, TypeError) as refresh_error:
+                    await show(callback.message, api_error_screen(
+                        refresh_error,
+                        "Время уже недоступно. Не получилось обновить список слотов",
+                        _menu_only(),
+                    ))
+                    return
+            await show(callback.message, api_error_screen(exc, "Не получилось перенести запись", _menu_only()))
+            return
+        except SubscriptionInactiveError:
+            await show(callback.message, ui.service_unavailable())
+            return
+        except Exception as exc:
+            await show(callback.message, api_error_screen(exc, "Не получилось перенести запись", _menu_only()))
+            return
+
+        await state.clear()
+        await show(callback.message, ui.appointment_rescheduled())
+        return
+
+    await show(callback.message, ui.ask_name(
+        first_name=callback.from_user.first_name, **_ctx(data), **_slot_ctx(data),
+    ))
     await state.set_state(BookingStates.entering_name)
-    return
+
+
+@dp.callback_query(F.data == "back_to_times")
+async def handle_back_to_times(callback: CallbackQuery, state: FSMContext):
+    """Назад к выбору времени (с экрана ввода имени)"""
+    await callback.answer()
+    data = await state.get_data()
+    times = data.get("available_times")
+    selected = data.get("date")
+    if not times or not selected:
+        await show(callback.message, failure_screen("Данные записи потерялись, начните заново", _menu_only()))
+        await state.clear()
+        return
+
+    await show(callback.message, ui.slots_screen(
+        times, **_ctx(data), day=date.fromisoformat(selected), today=_today(),
+    ))
+    await state.set_state(BookingStates.choosing_time)
+
+
+async def _is_review_reply(message: Message) -> bool:
+    if not message.reply_to_message:
+        return False
+    state = FSMContext(
+        storage=dp.storage,
+        key=StorageKey(
+            bot_id=message.bot.id,
+            chat_id=message.chat.id,
+            user_id=message.from_user.id,
+        ),
+    )
+    pending = (await state.get_data()).get("pending_reviews") or {}
+    return str(message.reply_to_message.message_id) in pending
+
+
+@dp.message(F.reply_to_message, _is_review_reply)
+async def process_review_reply(message: Message):
+    """Сохранить текстовый ответ на конкретный запрос отзыва."""
+    state = FSMContext(
+        storage=dp.storage,
+        key=StorageKey(
+            bot_id=message.bot.id,
+            chat_id=message.chat.id,
+            user_id=message.from_user.id,
+        ),
+    )
+    prompt_id = str(message.reply_to_message.message_id)
+    data = await state.get_data()
+    pending = dict(data.get("pending_reviews") or {})
+    review = pending.get(prompt_id)
+    if not review:
+        return
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Отправьте отзыв текстом или нажмите «Не оставлять отзыв».")
+        return
+    if len(text) > 4000:
+        await message.answer("Отзыв слишком длинный. Отправьте не более 4000 символов.")
+        return
+    try:
+        await api_request(
+            "POST",
+            review["review_endpoint"],
+            {
+                "appointment_id": review["appointment_id"],
+                "client_tg_id": message.from_user.id,
+                "text": text,
+            },
+        )
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        await message.answer(
+            "Не удалось сохранить отзыв. Ответьте на запрос ещё раз, чтобы повторить."
+        )
+        from bot.utils.logger import logger
+
+        logger.error(
+            "review_submission_failed",
+            appointment_id=review["appointment_id"],
+            user_id=message.from_user.id,
+            error=str(exc),
+        )
+        return
+    pending.pop(prompt_id, None)
+    await state.update_data(pending_reviews=pending)
+    await message.answer("Спасибо за отзыв!")
+
+
+@dp.callback_query(F.data.regexp(r"^review_skip:\d+$"))
+async def skip_review_request(callback: CallbackQuery):
+    appointment_id = int(callback.data.split(":")[1])
+    state = FSMContext(
+        storage=dp.storage,
+        key=StorageKey(
+            bot_id=callback.message.bot.id,
+            chat_id=callback.message.chat.id,
+            user_id=callback.from_user.id,
+        ),
+    )
+    data = await state.get_data()
+    pending = dict(data.get("pending_reviews") or {})
+    prompt_id = next(
+        (
+            key for key, value in pending.items()
+            if value.get("appointment_id") == appointment_id
+        ),
+        None,
+    )
+    if prompt_id is None:
+        await callback.answer("Запрос отзыва уже не активен", show_alert=True)
+        return
+    review = pending[prompt_id]
+    try:
+        await api_request(
+            "POST",
+            review["review_endpoint"],
+            {
+                "appointment_id": appointment_id,
+                "client_tg_id": callback.from_user.id,
+                "text": "",
+            },
+        )
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        from bot.utils.logger import logger
+
+        logger.error(
+            "review_skip_failed",
+            appointment_id=appointment_id,
+            user_id=callback.from_user.id,
+            error=str(exc),
+        )
+        await callback.answer("Не удалось сохранить ответ. Попробуйте ещё раз.", show_alert=True)
+        return
+    pending.pop(prompt_id, None)
+    await state.update_data(pending_reviews=pending)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Спасибо, ответ сохранён")
+
+
+@dp.callback_query(F.data.regexp(r"^appointment_(confirm|decline):\d+$"))
+async def process_appointment_confirmation(callback: CallbackQuery):
+    action_part, appointment_id = callback.data.split(":", 1)
+    action = action_part.removeprefix("appointment_")
+    endpoint = f"/api/v1/appointments/{appointment_id}/confirmation/"
+    try:
+        result = await api_request(
+            "POST",
+            endpoint,
+            {
+                "client_tg_id": callback.from_user.id,
+                "action": "confirm" if action == "confirm" else "decline",
+            },
+        )
+        if not isinstance(result, dict) or result.get("appointment_id") != int(appointment_id):
+            raise APIRequestError("API_ERROR", "Appointment confirmation response is invalid")
+    except (APIRequestError, SubscriptionInactiveError) as exc:
+        from bot.utils.logger import logger
+
+        logger.error(
+            "appointment_confirmation_failed",
+            appointment_id=appointment_id,
+            user_id=callback.from_user.id,
+            error=str(exc),
+        )
+        await callback.answer("Не удалось обновить запись. Попробуйте ещё раз.", show_alert=True)
+        return
+
+    text = (
+        "Спасибо! Визит подтверждён."
+        if action == "confirm"
+        else "Вы отказались от визита. Запись отменена."
+    )
+    await callback.message.edit_text(text, reply_markup=None, parse_mode=None)
+    await callback.answer("Ответ сохранён")
+
+
+async def _after_name(state: FSMContext, client_name: str) -> Screen:
+    """Имя принято — переходим к телефону."""
+    await state.update_data(client_name=client_name)
+    await state.set_state(BookingStates.entering_phone)
+    data = await state.get_data()
+    return ui.ask_phone(name=client_name, **_ctx(data), **_slot_ctx(data))
 
 
 @dp.message(BookingStates.entering_name)
 async def process_name_entry(message: Message, state: FSMContext):
     """Обработка ввода имени клиента после выбора времени"""
-    client_name = message.text.strip()
+    if await handle_widget_name_entry(message, state):
+        return
+    client_name = (message.text or "").strip()
     if not client_name:
-        await message.answer("Пожалуйста, введите ваше имя для записи.")
+        data = await state.get_data()
+        await flow_reply(message, state, ui.ask_name(
+            first_name=message.from_user.first_name, **_ctx(data), **_slot_ctx(data),
+            error="Пожалуйста, введите ваше имя для записи",
+        ))
         return
 
-    # Сохраняем имя и переходим к запросу телефона
-    await state.update_data(client_name=client_name)
-    safe_client_name = html.escape(client_name)
+    await flow_reply(message, state, await _after_name(state, client_name))
 
-    await message.answer(
-        f"📞 <b>Спасибо, {safe_client_name}!</b>\n\n"
-        f"Теперь введите номер телефона для связи:\n"
-        f"Например: +79991234567",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data="cancel")]]),
-        parse_mode="HTML"
-    )
-    await state.set_state(BookingStates.entering_phone)
+
+@dp.callback_query(F.data == "use_tg_name")
+async def process_use_tg_name(callback: CallbackQuery, state: FSMContext):
+    """Быстрый ввод: записать на имя из Telegram"""
+    if await state.get_state() != BookingStates.entering_name.state:
+        await callback.answer("Эта кнопка больше не активна")
+        return
+
+    client_name = (callback.from_user.first_name or "").strip()
+    if not client_name:
+        await callback.answer("Не удалось определить имя — введите его вручную", show_alert=True)
+        return
+
+    await callback.answer()
+    await flow_reply(callback.message, state, await _after_name(state, client_name))
 
 
 @dp.message(BookingStates.entering_phone)
 async def process_phone_entry(message: Message, state: FSMContext):
     """Обработка ввода номера телефона и создание записи"""
-    phone = message.text.strip()
+    if await handle_widget_phone_entry(message, state):
+        return
+    data = await state.get_data()
 
-    # Простая валидация номера телефона
-    if not phone or len(phone) < 10:
-        await message.answer("Похоже, номер указан неверно. Попробуйте ещё раз, например: +79991234567")
+    if (message.text or "").strip() == "Отмена":
+        await flow_reply(message, state, ui.booking_cancelled())
+        await state.clear()
         return
 
-    data = await state.get_data()
+    phone = phone_from_message(message)
+    if not phone or len(phone) < 10:
+        await flow_reply(message, state, ui.ask_phone(
+            name=data.get("client_name") or "", **_ctx(data), **_slot_ctx(data),
+            error="Поделитесь своим номером кнопкой или введите номер ещё раз.",
+        ))
+        return
+
     client_name = data.get("client_name")
     start_time = data.get("start_time")
     end_time = data.get("end_time")
     service_id = data.get("service_id")
     staff_id = data.get("staff_id")
 
-    if not start_time or not end_time or not service_id or not staff_id or not client_name:
-        await message.answer(
-            friendly_error_text("Не удалось восстановить данные записи, начните заново"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
+    async def finish(screen: Screen):
+        screen.reply_keyboard = ui.ReplyKeyboardRemove()
+        await flow_reply(message, state, screen)
         await state.clear()
+
+    if not start_time or not end_time or not service_id or not staff_id or not client_name:
+        await finish(failure_screen("Не удалось восстановить данные записи, начните заново", _menu_only()))
         return
 
     try:
@@ -902,11 +1205,7 @@ async def process_phone_entry(message: Message, state: FSMContext):
             params={"tg_id": message.from_user.id, "client_name": client_name, "phone": phone}
         )
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await message.answer("⏳ Слишком много запросов. Подождите немного и попробуйте снова.")
-        else:
-            await message.answer(friendly_error_text("Не получилось сохранить ваши данные"), parse_mode="HTML")
-        await state.clear()
+        await finish(api_error_screen(e, "Не получилось сохранить ваши данные", _menu_only()))
         return
 
     client_id = None
@@ -916,11 +1215,7 @@ async def process_phone_entry(message: Message, state: FSMContext):
             client_id = client_data.get("id")
 
     if not client_id:
-        await message.answer(
-            friendly_error_text("Не получилось определить ваш профиль, попробуйте ещё раз"),
-            parse_mode="HTML"
-        )
-        await state.clear()
+        await finish(failure_screen("Не получилось определить ваш профиль, попробуйте ещё раз", _menu_only()))
         return
 
     appointment_data = {
@@ -935,97 +1230,149 @@ async def process_phone_entry(message: Message, state: FSMContext):
     try:
         result = await api_request("POST", "/api/v1/appointments/create/", appointment_data)
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await message.answer("⏳ Слишком много запросов. Подождите немного и попробуйте снова.")
-        elif "APPOINTMENT_LIMIT_REACHED" in str(e):
-            await message.answer(
-                "📌 <b>Достигнут лимит активных записей</b>\n\n"
-                "Дождитесь завершения текущей записи или отмените одну из них "
-                "в разделе «Мои записи».",
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
+        if "APPOINTMENT_LIMIT_REACHED" in str(e):
+            await finish(ui.appointment_limit())
         else:
-            await message.answer(friendly_error_text("Не получилось создать запись"), parse_mode="HTML")
-        await state.clear()
+            await finish(api_error_screen(e, "Не получилось создать запись", _menu_only()))
         return
 
-    start_dt = datetime.fromisoformat(start_time)
-    end_dt = datetime.fromisoformat(end_time)
-
     # Конвертируем в локальное время для отображения
-    start_local = utc_to_local(start_dt)
-    end_local = utc_to_local(end_dt)
+    start_local = utc_to_local(datetime.fromisoformat(start_time))
+    end_local = utc_to_local(datetime.fromisoformat(end_time))
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="◀️ Главное меню", callback_data="back_to_main")]
-    ])
+    await finish(ui.booked(
+        service=result["service"]["name"],
+        price=result["service"]["price"],
+        staff=result["staff"]["name"],
+        start=start_local,
+        end=end_local,
+        today=_today(),
+    ))
 
-    await message.answer(
-        f"✅ <b>Готово! Вы записаны</b>\n\n"
-        f"✂️ Услуга: {result['service']['name']}\n"
-        f"👤 Мастер: {result['staff']['name']}\n"
-        f"💰 Стоимость: {result['service']['price']}₽\n"
-        f"📅 Дата: {start_local.strftime('%d.%m.%Y')}\n"
-        f"⏰ Время: {start_local.strftime('%H:%M')}–{end_local.strftime('%H:%M')}\n\n"
-        f"Ждём вас! Если планы изменятся — отменить запись можно "
-        f"в разделе «Мои записи».",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
 
-    await state.clear()
+# ───────────────────────── Мои записи ─────────────────────
+
+@dp.callback_query(F.data == "my_appointments")
+async def callback_my_appointments(callback: CallbackQuery):
+    """Показать записи клиента через callback"""
+    await callback.answer()
+    try:
+        await show(callback.message, await _appointments_screen(callback.from_user))
+    except SubscriptionInactiveError:
+        await show(callback.message, ui.service_unavailable())
+    except Exception as e:
+        await show(callback.message, api_error_screen(e, "Не получилось загрузить записи", _menu_only()))
 
 
 @dp.message(Command("my_appointments"))
 async def cmd_my_appointments(message: Message):
     """Показать записи клиента"""
     try:
-        client_data = await get_client_profile(message.from_user.id, message.from_user.first_name)
-        client_id = client_data["client"]["id"]
+        await send(message, await _appointments_screen(message.from_user))
+    except SubscriptionInactiveError:
+        await send(message, ui.service_unavailable())
+    except Exception as e:
+        await send(message, api_error_screen(e, "Не получилось загрузить записи", _menu_only()))
 
-        appointments = await api_request("GET", f"/api/v1/clients/{client_id}/appointments/")
 
-        if not appointments:
-            await message.answer(
-                "🗒 <b>У вас пока нет записей</b>\n\n"
-                "Когда запишетесь на услугу, она появится здесь.",
-                reply_markup=get_back_to_menu_keyboard(),
-                parse_mode="HTML"
-            )
+@dp.callback_query(F.data.regexp(r"^view_appointment_\d+$"))
+async def process_view_appointment(callback: CallbackQuery, state: FSMContext):
+    appointment_id = int(callback.data.rsplit("_", 1)[1])
+    await callback.answer()
+    await state.clear()
+    try:
+        profile = await get_client_profile(
+            callback.from_user.id,
+            callback.from_user.first_name,
+            callback.from_user.username,
+        )
+        client_id = profile["client"]["id"]
+        appointments = await api_request(
+            "GET",
+            f"/api/v1/clients/{client_id}/appointments/",
+        )
+        appointment_data = next(
+            (
+                item for item in appointments or []
+                if isinstance(item, dict)
+                and item.get("id") == appointment_id
+                and item.get("client_id") == client_id
+            ),
+            None,
+        )
+        if appointment_data is None:
+            await show(callback.message, ui.appointment_not_found())
             return
 
-        # Формируем сообщение со списком записей
-        text = "📋 <b>Ваши записи</b>\n\n"
-        buttons = []
+        appointment = parse_appt(appointment_data, utc_to_local)
+        await show(callback.message, ui.appointment_detail(appointment, _today()))
+    except SubscriptionInactiveError:
+        await show(callback.message, ui.service_unavailable())
+    except Exception as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось открыть запись", _menu_only()))
 
-        for appointment in appointments:
-            start_time = datetime.fromisoformat(appointment["start_time"])
-            start_time_local = utc_to_local(start_time)
-            date_str = start_time_local.strftime("%d.%m.%Y")
-            time_str = start_time_local.strftime("%H:%M")
 
-            text += (
-                f"📅 <b>{date_str} в {time_str}</b>\n"
-                f"✂️ {appointment['service']['name']}\n"
-                f"👤 Мастер: {appointment['staff']['name']}\n"
-                f"💰 {appointment['service']['price']}₽\n\n"
-            )
+@dp.callback_query(F.data.regexp(r"^reschedule_appointment_\d+$"))
+async def process_reschedule_appointment(callback: CallbackQuery, state: FSMContext):
+    appointment_id = int(callback.data.rsplit("_", 1)[1])
+    await callback.answer()
+    await state.clear()
 
-            buttons.append([InlineKeyboardButton(
-                text=f"❌ Отменить запись {date_str} в {time_str}",
-                callback_data=f"cancel_appointment_{appointment['id']}"
-            )])
+    try:
+        profile = await get_client_profile(
+            callback.from_user.id,
+            callback.from_user.first_name,
+            callback.from_user.username,
+        )
+        client_id = profile["client"]["id"]
+        appointments = await api_request(
+            "GET",
+            f"/api/v1/clients/{client_id}/appointments/",
+        )
+        appointment = next(
+            (
+                item for item in appointments or []
+                if isinstance(item, dict)
+                and item.get("id") == appointment_id
+                and item.get("client_tg_id") == callback.from_user.id
+            ),
+            None,
+        )
+        if appointment is None:
+            await show(callback.message, failure_screen("Запись не найдена или уже недоступна", _menu_only()))
+            return
 
-        buttons.append([InlineKeyboardButton(text="◀️ Главное меню", callback_data="back_to_main")])
+        service_id = appointment.get("service_id")
+        staff_id = appointment.get("staff_id")
+        expected_start_time = appointment.get("start_time")
+        if not service_id or not staff_id or not expected_start_time:
+            await show(callback.message, failure_screen("Не удалось определить данные записи", _menu_only()))
+            return
+        if utc_to_local(datetime.fromisoformat(expected_start_time)) <= local_now():
+            await show(callback.message, failure_screen(
+                "Перенести можно только запись, которая ещё не началась.",
+                _menu_only(),
+            ))
+            return
 
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
-    except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await message.answer("⏳ Слишком много запросов. Подождите немного.")
-        else:
-            await message.answer(friendly_error_text("Не получилось загрузить записи"), parse_mode="HTML")
+        service, staffs = await _service_and_staffs(service_id)
+        staff = next((item for item in staffs if item.get("id") == staff_id), None)
+        if service is None or staff is None:
+            await show(callback.message, failure_screen("Услуга или мастер больше недоступны", _menu_only()))
+            return
+
+        await _remember_service(state, service, staffs)
+        await state.update_data(
+            reschedule_appointment_id=appointment_id,
+            expected_start_time=expected_start_time,
+        )
+        await _start_booking_for_staff(callback, state, service, staff)
+    except SubscriptionInactiveError:
+        await show(callback.message, ui.service_unavailable())
+    except (APIRequestError, KeyError, TypeError) as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось начать перенос записи", _menu_only()))
+    except Exception as exc:
+        await show(callback.message, api_error_screen(exc, "Не получилось начать перенос записи", _menu_only()))
 
 
 @dp.callback_query(F.data.startswith("cancel_appointment_"))
@@ -1033,19 +1380,7 @@ async def process_cancel_appointment(callback: CallbackQuery):
     """Запрос подтверждения отмены записи"""
     appointment_id = int(callback.data.split("_")[2])
     await callback.answer()
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Да, отменить запись", callback_data=f"confirm_cancel_{appointment_id}")],
-        [InlineKeyboardButton(text="↩️ Не отменять", callback_data="my_appointments")],
-    ])
-
-    await callback.message.edit_text(
-        "⚠️ <b>Отменить запись?</b>\n\n"
-        "Это действие нельзя будет вернуть. Если передумаете — "
-        "придётся записываться заново.",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
+    await show(callback.message, ui.confirm_cancel(appointment_id))
 
 
 @dp.callback_query(F.data.startswith("confirm_cancel_"))
@@ -1053,30 +1388,24 @@ async def process_confirm_cancel_appointment(callback: CallbackQuery):
     """Подтверждённая отмена существующей записи"""
     appointment_id = int(callback.data.split("_")[2])
 
-    # Получаем client_id
-    client_data = await get_client_profile(callback.from_user.id, callback.from_user.first_name)
-    client_id = client_data["client"]["id"] if client_data and "client" in client_data else None
-
-    if not client_id:
-        await callback.message.edit_text(
-            friendly_error_text("Не удалось определить ваш профиль"),
-            reply_markup=get_back_to_menu_keyboard(),
-            parse_mode="HTML"
-        )
-        return
-
     try:
+        # Получаем client_id
+        client_data = await get_client_profile(
+            callback.from_user.id,
+            callback.from_user.first_name,
+            callback.from_user.username,
+        )
+        client_id = client_data["client"]["id"] if client_data and "client" in client_data else None
+
+        if not client_id:
+            await show(callback.message, failure_screen("Не удалось определить ваш профиль", _menu_only()))
+            return
+
         await api_request("POST", f"/api/v1/clients/{client_id}/appointments/{appointment_id}/")
 
         await callback.answer("Запись отменена")
-        await callback.message.edit_text(
-            "✅ <b>Запись отменена</b>\n\n"
-            "Будем рады видеть вас снова!",
-            reply_markup=get_client_main_menu(),
-            parse_mode="HTML"
-        )
+        await show(callback.message, ui.cancelled())
+    except SubscriptionInactiveError:
+        await show(callback.message, ui.service_unavailable())
     except Exception as e:
-        if "RATE_LIMIT" in str(e):
-            await callback.message.edit_text("⏳ Слишком много запросов. Подождите немного и попробуйте снова.")
-        else:
-            await callback.message.edit_text(friendly_error_text("Не получилось отменить запись"), parse_mode="HTML")
+        await show(callback.message, api_error_screen(e, "Не получилось отменить запись", _menu_only()))

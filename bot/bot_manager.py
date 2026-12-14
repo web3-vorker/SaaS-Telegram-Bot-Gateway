@@ -10,6 +10,7 @@ from bot.utils.logger import logger, token_fingerprint
 from bot.utils.security import decrypt_secret
 from api.errors.custom_exceptions import BotRegistrationError
 from bot.db.models.telegram_bot import TelegramBot
+from bot.widgets.api import ALLOWED_UPDATES
 
 
 @dataclass
@@ -98,13 +99,13 @@ class BotManager:
 
     async def start_runtime_bot(self, bot_record: TelegramBot) -> BotInfo:
         bot_token = decrypt_secret(bot_record.bot_token_encrypted)
-        existing = self._bots.get(bot_token)
-        bot_info = existing or self.register_runtime_bot(bot_record)
+        bot_info = self.register_runtime_bot(bot_record)
         if self.config.mode == "webhook" and self.config.webhook_base_url:
             bot = await self.get_bot(bot_info.bot_token)
             try:
                 await bot.set_webhook(
-                    url=f"{self.config.webhook_base_url.rstrip('/')}/webhook/{bot_info.bot_tg_id}"
+                    url=f"{self.config.webhook_base_url.rstrip('/')}/webhook/{bot_info.bot_tg_id}",
+                    allowed_updates=ALLOWED_UPDATES,
                 )
             except Exception as exc:
                 await self.unregister_runtime_bot(bot_info.bot_token)

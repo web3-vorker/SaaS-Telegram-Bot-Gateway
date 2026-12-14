@@ -11,6 +11,7 @@ import os
 import argparse
 from bot.bot_manager import bot_manager
 from bot.db.session import SessionFactory, dispose_engine
+from bot.widgets.api import ALLOWED_UPDATES
 
 
 async def set_webhooks(ngrok_url: str):
@@ -24,7 +25,10 @@ async def set_webhooks(ngrok_url: str):
             bot = await bot_manager.get_bot(token)
             webhook_url = f"{ngrok_url.rstrip('/')}/webhook/{bot_info.bot_tg_id}"
             try:
-                await bot.set_webhook(webhook_url)
+                await bot.set_webhook(
+                    webhook_url,
+                    allowed_updates=ALLOWED_UPDATES,
+                )
                 print(f"Bot {bot_info.bot_tg_id} -> {webhook_url}")
             except Exception as exc:
                 print(f"Failed to set webhook for bot {bot_info.bot_tg_id}: {exc}")

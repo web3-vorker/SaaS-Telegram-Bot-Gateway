@@ -20,7 +20,7 @@ class GatewayConfig:
     runtime_host: str
     runtime_port: int
     internal_api_key: str | None
-    onboarding_to_gateway_secret: str | None
+    billing_service_key: str | None
     webhook_base_url: str | None
     mode: str
 
@@ -35,7 +35,7 @@ class GatewayConfig:
         runtime_host = os.getenv("RUNTIME_HOST", "127.0.0.1")
         runtime_port = int(os.getenv("RUNTIME_PORT", "8002"))
         internal_api_key = os.getenv("GATEWAY_INTERNAL_API_KEY")
-        onboarding_to_gateway_secret = os.getenv("ONBOARDING_TO_GATEWAY_SECRET")
+        billing_service_key = os.getenv("BILLING_SERVICE_KEY")
         webhook_base_url = os.getenv("WEBHOOK_BASE_URL")
         mode = os.getenv("MODE", "polling").lower()
 
@@ -49,7 +49,7 @@ class GatewayConfig:
             runtime_host=runtime_host,
             runtime_port=runtime_port,
             internal_api_key=internal_api_key,
-            onboarding_to_gateway_secret=onboarding_to_gateway_secret,
+            billing_service_key=billing_service_key,
             webhook_base_url=webhook_base_url,
             mode=mode,
         )

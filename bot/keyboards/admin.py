@@ -1,31 +1,20 @@
-# Клавиатуры для админ-панели
-
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+# Клавиатуры для админ-панели (тонкие обёртки над bot.ui)
 
 from bot.config.config import bot_config
+from bot.ui.core import keyboard, nav
+from bot.ui.admin import panel, renew_markup
 
 
-def get_admin_main_keyboard():
+def get_admin_main_keyboard(stats: dict | None = None):
     """Главное меню админ-панели"""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Записи", callback_data="admin_all_appointments")],
-        [InlineKeyboardButton(text="➕ Создать запись", callback_data="admin_create_appointment")],
-        [InlineKeyboardButton(text="👥 Управление сотрудниками", callback_data="admin_manage_staffs")],
-        [InlineKeyboardButton(text="🛠️ Управление услугами", callback_data="admin_manage_services")],
-        [InlineKeyboardButton(text="📅 Управление графиком", callback_data="admin_manage_schedule")],
-        [InlineKeyboardButton(text="⭐ Подписка", callback_data="admin_subscription_info")]
-    ])
+    return panel(stats).markup
 
 
 def get_admin_back_keyboard():
     """Кнопка назад в админ-панель"""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_back")]
-    ])
+    return keyboard(nav(back="admin_back"))
+
 
 def get_renew_subscription():
-    """Кнопка продлить подписку """
-    admin_username = bot_config.admin_username
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💬 Продлить подписку", url=f"https://t.me/{admin_username}")]
-    ])
+    """Кнопка продлить подписку (None, если контакт администратора не задан)"""
+    return renew_markup(bot_config.admin_username)
