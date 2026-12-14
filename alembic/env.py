@@ -7,6 +7,7 @@ from sqlalchemy import engine_from_config, pool
 from bot.config.gateway_config import gateway_config
 from bot.db.base import Base
 from bot.db.models import telegram_bot  # noqa: F401
+from bot.db.models import analytics_report_delivery  # noqa: F401
 
 config = context.config
 config.set_main_option("sqlalchemy.url", gateway_config.database_url.replace("+aiosqlite", "").replace("+asyncpg", ""))

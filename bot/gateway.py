@@ -5,10 +5,12 @@ from .bot_manager import bot_manager
 from .utils.api import close_http_client
 from .utils.events import poll_events
 from .widgets.api import ALLOWED_UPDATES
+from .services.analytics_reports import start_analytics_report_consumer
 import bot.handlers.client  # noqa: F401
 import bot.handlers.admin  # noqa: F401
 import bot.handlers.staff  # noqa: F401
 import bot.handlers.services  # noqa: F401
+import bot.handlers.analytics  # noqa: F401
 from .utils.logger import logger
 from .db.session import SessionFactory, dispose_engine
 from .runtime_api import app as runtime_app
@@ -25,7 +27,7 @@ async def poll_bot_updates(
     """
     offset = 0
     logger.info("starting_bot_polling", bot_index=bot_index)
-    
+
     try:
         while True:
             try:
@@ -35,7 +37,6 @@ async def poll_bot_updates(
                     timeout=30,
                     allowed_updates=ALLOWED_UPDATES,
                 )
-                
                 if updates:
                     logger.info("got_updates", bot_index=bot_index, count=len(updates))
                     for update in updates:
@@ -45,14 +46,14 @@ async def poll_bot_updates(
                 else:
                     # Если нет обновлений, небольшая задержка чтобы не молотить API
                     await asyncio.sleep(0.1)
-                    
+
             except asyncio.CancelledError:
                 logger.info("polling_cancelled", bot_index=bot_index)
                 raise
             except Exception as e:
                 logger.error("polling_error", bot_index=bot_index, error=str(e), exc_info=True)
                 await asyncio.sleep(1)  # Задержка перед переподключением
-                
+
     except asyncio.CancelledError:
         logger.info("bot_polling_stopped", bot_index=bot_index)
         raise
@@ -91,7 +92,8 @@ async def main() -> None:
 
     # Запускаем polling событий из backend
     event_task = asyncio.create_task(poll_events(bot_manager))
-    
+    analytics_report_task = start_analytics_report_consumer(bot_manager)
+
     try:
         if registered_tokens:
             await bot_manager.wait_for_polling()
@@ -107,6 +109,9 @@ async def main() -> None:
         await runtime_task
         # Останавливаем все задачи при выходе
         event_task.cancel()
+        if analytics_report_task is not None:
+            analytics_report_task.cancel()
+            await asyncio.gather(analytics_report_task, return_exceptions=True)
         await bot_manager.close_all()
         await close_http_client()
         await dispose_engine()

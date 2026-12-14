@@ -1,5 +1,4 @@
 import logging
-
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
@@ -10,9 +9,7 @@ from api.errors.custom_exceptions import GatewayAPIError
 from api.routers.router import bot_router
 from bot.db.session import SessionDep
 
-
 logger = logging.getLogger(__name__)
-
 app = FastAPI(
     title="TG Bot Gateway API",
     version="1.0.0",
@@ -41,6 +38,10 @@ async def health_check(session: SessionDep) -> JSONResponse:
             "checks": {"database": "ok"},
         },
     )
+
+
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 def _error_response(
